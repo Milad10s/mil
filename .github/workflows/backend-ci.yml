@@ -1,0 +1,132 @@
+name: ABRESAN Backend CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'ABRESAN.Backend/**'
+      - '.github/workflows/backend-ci.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'ABRESAN.Backend/**'
+      - '.github/workflows/backend-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  CI_PG_HOST: '127.0.0.1'
+  CI_PG_PORT: '5432'
+  CI_PG_USER: 'abresan_ci'
+  CI_PG_PASSWORD: 'abresan_ci_ephemeral_test_pw'
+  CI_PG_MIGRATION_DB: 'abresan_ci_migrations'
+
+jobs:
+  backend-qa:
+    name: Build, Migrations & Integration Tests (.NET 10 + PostgreSQL 17)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: abresan_ci_migrations
+          POSTGRES_USER: abresan_ci
+          POSTGRES_PASSWORD: abresan_ci_ephemeral_test_pw
+          TZ: UTC
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U abresan_ci -d abresan_ci_migrations"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify .NET 10 SDK and PostgreSQL 17 service
+        run: |
+          dotnet --info
+          pg_isready -h "$CI_PG_HOST" -p "$CI_PG_PORT" -U "$CI_PG_USER" -d "$CI_PG_MIGRATION_DB"
+          PGPASSWORD="$CI_PG_PASSWORD" psql -h "$CI_PG_HOST" -p "$CI_PG_PORT" -U "$CI_PG_USER" -d "$CI_PG_MIGRATION_DB" -c "SELECT version();"
+
+      - name: Restore NuGet dependencies
+        run: dotnet restore ABRESAN.Backend/ABRESAN.Backend.sln
+
+      - name: Build solution (Release)
+        run: dotnet build ABRESAN.Backend/ABRESAN.Backend.sln --configuration Release --no-restore
+
+      - name: Install EF Core CLI (10.0.0)
+        run: |
+          dotnet tool install --global dotnet-ef --version 10.0.0
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Verify and apply EF Core Migrations on empty ephemeral PostgreSQL database
+        env:
+          ABRESAN_DESIGNTIME_CONNECTION: "Host=${{ env.CI_PG_HOST }};Port=${{ env.CI_PG_PORT }};Database=${{ env.CI_PG_MIGRATION_DB }};Username=${{ env.CI_PG_USER }};Password=${{ env.CI_PG_PASSWORD }}"
+          ConnectionStrings__DefaultConnection: "Host=${{ env.CI_PG_HOST }};Port=${{ env.CI_PG_PORT }};Database=${{ env.CI_PG_MIGRATION_DB }};Username=${{ env.CI_PG_USER }};Password=${{ env.CI_PG_PASSWORD }}"
+        run: |
+          dotnet ef migrations has-pending-model-changes \
+            --project ABRESAN.Backend/src/ABRESAN.Infrastructure/ABRESAN.Infrastructure.csproj \
+            --startup-project ABRESAN.Backend/src/ABRESAN.Api/ABRESAN.Api.csproj \
+            --configuration Release \
+            --no-build
+
+          dotnet ef database update \
+            --project ABRESAN.Backend/src/ABRESAN.Infrastructure/ABRESAN.Infrastructure.csproj \
+            --startup-project ABRESAN.Backend/src/ABRESAN.Api/ABRESAN.Api.csproj \
+            --configuration Release \
+            --no-build
+
+          PGPASSWORD="$CI_PG_PASSWORD" psql -h "$CI_PG_HOST" -p "$CI_PG_PORT" -U "$CI_PG_USER" -d "$CI_PG_MIGRATION_DB" \
+            -c "SELECT \"MigrationId\", \"ProductVersion\" FROM __ef_migrations_history ORDER BY \"MigrationId\";" \
+            -c "SELECT indexname, indexdef FROM pg_indexes WHERE indexname = 'UX_attendance_records_single_open_per_employee';" \
+            -c "SELECT tgname, tgrelid::regclass FROM pg_trigger WHERE NOT tgisinternal ORDER BY tgname;"
+
+      - name: Run all xUnit tests (including Migration & Attendance integration tests)
+        env:
+          ABRESAN_TEST_POSTGRES_ADMIN_CONNECTION: "Host=${{ env.CI_PG_HOST }};Port=${{ env.CI_PG_PORT }};Database=postgres;Username=${{ env.CI_PG_USER }};Password=${{ env.CI_PG_PASSWORD }}"
+        run: |
+          dotnet test ABRESAN.Backend/tests/ABRESAN.Tests/ABRESAN.Tests.csproj \
+            --configuration Release \
+            --no-build \
+            --verbosity normal \
+            --logger "trx;LogFileName=all-tests.trx" \
+            --results-directory TestResults
+
+      - name: Verify Attendance concurrency & partial unique index tests explicitly
+        env:
+          ABRESAN_TEST_POSTGRES_ADMIN_CONNECTION: "Host=${{ env.CI_PG_HOST }};Port=${{ env.CI_PG_PORT }};Database=postgres;Username=${{ env.CI_PG_USER }};Password=${{ env.CI_PG_PASSWORD }}"
+        run: |
+          dotnet test ABRESAN.Backend/tests/ABRESAN.Tests/ABRESAN.Tests.csproj \
+            --configuration Release \
+            --no-build \
+            --filter "FullyQualifiedName~AttendanceTests.ConcurrentCheckIn|FullyQualifiedName~AttendanceTests.AttendanceRecords_PartialUniqueIndex" \
+            --verbosity normal \
+            --logger "trx;LogFileName=attendance-concurrency.trx" \
+            --results-directory TestResults
+
+      - name: Upload xUnit TRX test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: abresan-backend-test-results
+          path: TestResults/*.trx
+          if-no-files-found: ignore
