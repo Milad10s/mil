@@ -70,7 +70,9 @@ public sealed class HttpCurrentUserService : ICurrentUserService
                     ReasonCode: "NO_HTTP_CONTEXT");
             }
 
-            var forwarded = Context.Request.Headers["X-Forwarded-For"].FirstOrDefault();
+            var forwarded = Context.Request.Headers.TryGetValue("X-Forwarded-For", out var xffValues)
+                ? string.Join(",", xffValues.Where(v => !string.IsNullOrWhiteSpace(v)))
+                : null;
             return _networkPolicy.Evaluate(Context.Connection.RemoteIpAddress, forwarded);
         }
     }

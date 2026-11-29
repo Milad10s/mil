@@ -21,8 +21,21 @@ namespace ABRESAN.Infrastructure.Persistence.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
             modelBuilder.HasSequence<long>("personnel_code_seq").StartsAt(1001L);
-            BuildSnapshotModel(modelBuilder);
+            BuildPendingCorrectionUniqueIndexSnapshotModel(modelBuilder);
 #pragma warning restore 612, 618
+        }
+
+        internal static void BuildPendingCorrectionUniqueIndexSnapshotModel(ModelBuilder modelBuilder)
+        {
+            BuildSnapshotModel(modelBuilder);
+
+            modelBuilder.Entity("ABRESAN.Domain.Entities.AttendanceCorrectionRequest", b =>
+            {
+                b.HasIndex("AttendanceRecordId")
+                    .IsUnique()
+                    .HasDatabaseName("UX_attendance_correction_requests_single_pending_per_record")
+                    .HasFilter("\"Status\" = 1");
+            });
         }
 
         internal static void BuildSnapshotModel(ModelBuilder modelBuilder)

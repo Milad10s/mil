@@ -219,10 +219,16 @@ public sealed record AttendanceDecisionRequest(
     bool Approve,
     string Comment);
 
-// Incomplete Attendance Resolution
+// Incomplete Attendance Resolution & Explicit Detection
 public sealed record ResolveIncompleteAttendanceRequest(
     DateTimeOffset? ResolvedCheckOutUtc,
     string Comment);
+
+public sealed record IncompleteAttendanceDetectionResponse(
+    int FlaggedCount,
+    IReadOnlyList<Guid> FlaggedRecordIds,
+    DateTimeOffset DetectedAtUtc,
+    string DetectedAtIran);
 
 // Supervisor Temporary Registration
 public sealed record SupervisorTemporaryAttendanceRequest(

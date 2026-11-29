@@ -45,19 +45,28 @@ public sealed class NetworkAccessPolicyService : INetworkAccessPolicy
         if (isViaTrustedProxy && !string.IsNullOrWhiteSpace(forwardedForHeader))
         {
             // Walk right-to-left skipping trusted proxies to find the first untrusted client hop.
+            // If an entry cannot be parsed as a valid IP, fail closed rather than trusting left-side values.
             var candidates = forwardedForHeader
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
             for (var i = candidates.Length - 1; i >= 0; i--)
             {
-                if (IPAddress.TryParse(candidates[i], out var parsed))
+                if (!IPAddress.TryParse(candidates[i], out var parsed))
                 {
-                    var normalizedCandidate = NormalizeIp(parsed);
-                    if (!ContainsIp(_trustedProxies, normalizedCandidate))
-                    {
-                        effectiveIp = normalizedCandidate;
-                        break;
-                    }
+                    return new NetworkAccessEvaluation(
+                        null,
+                        isViaTrustedProxy,
+                        NetworkZone.PublicUntrusted,
+                        IsAllowedForStandardAttendance: false,
+                        IsAllowedForManagerRemoteAccess: false,
+                        ReasonCode: "INVALID_FORWARDED_FOR_HEADER");
+                }
+
+                var normalizedCandidate = NormalizeIp(parsed);
+                if (!ContainsIp(_trustedProxies, normalizedCandidate))
+                {
+                    effectiveIp = normalizedCandidate;
+                    break;
                 }
             }
         }

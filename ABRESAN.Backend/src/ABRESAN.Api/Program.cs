@@ -136,7 +136,9 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy("auth-strict", httpContext =>
     {
         var networkPolicy = httpContext.RequestServices.GetRequiredService<INetworkAccessPolicy>();
-        var forwardedFor = httpContext.Request.Headers["X-Forwarded-For"].FirstOrDefault();
+        var forwardedFor = httpContext.Request.Headers.TryGetValue("X-Forwarded-For", out var xffValues)
+            ? string.Join(",", xffValues.Where(v => !string.IsNullOrWhiteSpace(v)))
+            : null;
         var evaluation = networkPolicy.Evaluate(httpContext.Connection.RemoteIpAddress, forwardedFor);
         var partitionKey = evaluation.ResolvedClientIp?.ToString()
             ?? httpContext.Connection.RemoteIpAddress?.ToString()

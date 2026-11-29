@@ -175,6 +175,16 @@ public sealed class AttendanceController : ControllerBase
         return result.IsSuccess ? Ok(result.Value) : this.ToProblemResult(result.Error);
     }
 
+    [HttpPost("incomplete/detect")]
+    [RequirePermission(SystemPermissions.AttendanceApprove)]
+    [ProducesResponseType(typeof(IncompleteAttendanceDetectionResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    public async Task<IActionResult> DetectIncompleteAttendance(CancellationToken ct)
+    {
+        var result = await _attendanceService.DetectIncompleteAttendanceAsync(ct);
+        return result.IsSuccess ? Ok(result.Value) : this.ToProblemResult(result.Error);
+    }
+
     [HttpPost("{recordId:guid}/resolve-incomplete")]
     [RequirePermission(SystemPermissions.AttendanceApprove)]
     [ProducesResponseType(typeof(AttendanceRecordDetailDto), StatusCodes.Status200OK)]

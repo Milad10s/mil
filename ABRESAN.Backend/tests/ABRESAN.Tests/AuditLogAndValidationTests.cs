@@ -160,4 +160,38 @@ public sealed class AuditLogAndValidationTests : IAsyncLifetime
         Assert.False(managerVpn.IsAllowedForStandardAttendance);
         Assert.True(managerVpn.IsAllowedForManagerRemoteAccess);
     }
+
+    [Fact]
+    public void NetworkAccessPolicy_ShouldFailClosedOnMalformedForwardedFor_AndWalkMultiHopTrustedProxiesRightToLeft()
+    {
+        var policy = new NetworkAccessPolicyService(Options.Create(new NetworkPolicyOptions
+        {
+            EnforceFactoryLanForStandardAttendance = true,
+            EnforceManagerNetworkPolicy = true,
+            TrustedProxies = ["10.10.0.5/32", "10.10.0.6/32"],
+            FactoryLanCidrs = ["192.168.50.0/24"],
+            ManagerVpnCidrs = ["172.20.0.0/16"]
+        }));
+
+        // Spoofed LAN IP on the left with real public client appended on the right -> MUST resolve right-most untrusted IP and block
+        var spoofedChain = policy.Evaluate(IPAddress.Parse("10.10.0.5"), "192.168.50.10, 203.0.113.77, 10.10.0.6");
+        Assert.Equal(NetworkZone.PublicUntrusted, spoofedChain.Zone);
+        Assert.Equal(IPAddress.Parse("203.0.113.77"), spoofedChain.ResolvedClientIp);
+        Assert.False(spoofedChain.IsAllowedForStandardAttendance);
+        Assert.False(spoofedChain.IsAllowedForManagerRemoteAccess);
+
+        // Malformed hop on the right MUST fail closed instead of skipping to a spoofed LAN IP on the left
+        var malformed = policy.Evaluate(IPAddress.Parse("10.10.0.5"), "192.168.50.10, not-a-valid-ip");
+        Assert.Equal(NetworkZone.PublicUntrusted, malformed.Zone);
+        Assert.Equal("INVALID_FORWARDED_FOR_HEADER", malformed.ReasonCode);
+        Assert.False(malformed.IsAllowedForStandardAttendance);
+        Assert.False(malformed.IsAllowedForManagerRemoteAccess);
+
+        // Valid Factory LAN client behind two trusted proxies -> allowed
+        var validMultiHop = policy.Evaluate(IPAddress.Parse("10.10.0.5"), "203.0.113.5, 192.168.50.25, 10.10.0.6");
+        Assert.Equal(NetworkZone.FactoryInternalNetwork, validMultiHop.Zone);
+        Assert.Equal(IPAddress.Parse("192.168.50.25"), validMultiHop.ResolvedClientIp);
+        Assert.True(validMultiHop.IsAllowedForStandardAttendance);
+        Assert.True(validMultiHop.IsAllowedForManagerRemoteAccess);
+    }
 }

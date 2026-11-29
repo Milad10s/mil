@@ -160,6 +160,10 @@ public sealed class AttendanceCorrectionRequestConfiguration : IEntityTypeConfig
         builder.Property(c => c.ManagerComment).HasMaxLength(1000);
 
         builder.HasIndex(c => c.AttendanceRecordId);
+        builder.HasIndex(c => c.AttendanceRecordId)
+            .HasDatabaseName("UX_attendance_correction_requests_single_pending_per_record")
+            .IsUnique()
+            .HasFilter("\"Status\" = 1");
         builder.HasIndex(c => c.EmployeeId);
         builder.HasIndex(c => c.RequestedByUserId);
         builder.HasIndex(c => c.ReviewedByManagerUserId);

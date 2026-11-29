@@ -6,6 +6,8 @@ using ABRESAN.Domain.Enums;
 using ABRESAN.Infrastructure.Persistence;
 using ABRESAN.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -150,5 +152,108 @@ public sealed class DatabaseAndMigrationTests : IAsyncLifetime
         Assert.True(result.IsSuccess);
         Assert.Equal("ABR-01001", result.Value.first);
         Assert.Equal("ABR-01002", result.Value.second);
+    }
+
+    [Fact]
+    public async Task AddPendingCorrectionUniqueIndexMigration_ShouldApplyOnEmptyDatabase_AndAbortNonDestructivelyOnConflictingPendingRows()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+
+        // 1. Verify migration applied cleanly on empty database with no pending migrations and index present in PostgreSQL
+        var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
+        var pending = (await db.Database.GetPendingMigrationsAsync()).ToList();
+        Assert.Contains("20261130010000_AddPendingCorrectionUniqueIndex", applied);
+        Assert.Empty(pending);
+
+        var indexExists = await db.Database
+            .SqlQueryRaw<int>(
+                "SELECT COUNT(*)::int AS \"Value\" FROM pg_indexes WHERE tablename = 'attendance_correction_requests' AND indexname = 'UX_attendance_correction_requests_single_pending_per_record'")
+            .SingleAsync();
+        Assert.Equal(1, indexExists);
+
+        // 2. Roll back only the new migration to simulate a pre-migration database with legacy conflicting Pending rows
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync("20261130000000_AddAttendanceModule");
+
+        var now = DateTimeOffset.UtcNow;
+        var user = new User
+        {
+            Username = "mig.conflict.user",
+            NormalizedUsername = "MIG.CONFLICT.USER",
+            PhoneNumber = "09129998877",
+            PasswordHash = "hash-placeholder",
+            IsActive = true,
+            CreatedAtUtc = now
+        };
+        db.Users.Add(user);
+
+        var employee = new Employee
+        {
+            UserId = user.Id,
+            PersonnelCode = "MIG-CONF-1",
+            FirstName = "تست",
+            LastName = "مهاجرت",
+            MobileNumber = "09129998877",
+            HireDateUtc = now,
+            Status = EmploymentStatus.Active,
+            CreatedAtUtc = now
+        };
+        db.Employees.Add(employee);
+
+        var record = new AttendanceRecord
+        {
+            EmployeeId = employee.Id,
+            AttendanceDateIran = DateOnly.FromDateTime(now.UtcDateTime),
+            CheckInUtc = now.AddHours(-8),
+            CheckOutUtc = now.AddHours(-1),
+            Status = AttendanceRecordStatus.Completed,
+            CreatedAtUtc = now
+        };
+        db.AttendanceRecords.Add(record);
+
+        var corr1 = new AttendanceCorrectionRequest
+        {
+            AttendanceRecordId = record.Id,
+            EmployeeId = employee.Id,
+            RequestedByUserId = user.Id,
+            OriginalCheckInUtc = record.CheckInUtc,
+            ProposedCheckInUtc = record.CheckInUtc!.Value.AddMinutes(-10),
+            Reason = "رکورد متعارض اول پیش از Migration",
+            Status = AttendanceCorrectionStatus.Pending,
+            RequestedAtUtc = now,
+            CreatedAtUtc = now
+        };
+        var corr2 = new AttendanceCorrectionRequest
+        {
+            AttendanceRecordId = record.Id,
+            EmployeeId = employee.Id,
+            RequestedByUserId = user.Id,
+            OriginalCheckInUtc = record.CheckInUtc,
+            ProposedCheckInUtc = record.CheckInUtc!.Value.AddMinutes(-20),
+            Reason = "رکورد متعارض دوم پیش از Migration",
+            Status = AttendanceCorrectionStatus.Pending,
+            RequestedAtUtc = now.AddMinutes(1),
+            CreatedAtUtc = now.AddMinutes(1)
+        };
+        db.AttendanceCorrectionRequests.AddRange(corr1, corr2);
+        await db.SaveChangesAsync();
+
+        // 3. Attempting to apply 20261130010000_AddPendingCorrectionUniqueIndex MUST abort with explicit conflict report
+        var migrationEx = await Assert.ThrowsAnyAsync<System.Data.Common.DbException>(() =>
+            migrator.MigrateAsync("20261130010000_AddPendingCorrectionUniqueIndex"));
+
+        Assert.Equal("23505", migrationEx.SqlState);
+        Assert.Contains(record.Id.ToString(), migrationEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        // 4. Verify ZERO rows were deleted or modified by the aborted migration
+        var remainingPending = await db.AttendanceCorrectionRequests
+            .AsNoTracking()
+            .Where(c => c.AttendanceRecordId == record.Id)
+            .ToListAsync();
+
+        Assert.Equal(2, remainingPending.Count);
+        Assert.All(remainingPending, c => Assert.Equal(AttendanceCorrectionStatus.Pending, c.Status));
+        Assert.DoesNotContain("20261130010000_AddPendingCorrectionUniqueIndex", await db.Database.GetAppliedMigrationsAsync());
     }
 }

@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<doc>
+    <assembly>
+        <name>ABRESAN.Api</name>
+    </assembly>
+    <members>
+        <member name="T:ABRESAN.Api.Controllers.V1.AttendanceController">
+            <summary>
+            Operational Attendance Module API (v1).
+            Direct PUT / PATCH / DELETE on attendance records are intentionally NOT exposed;
+            all state changes must go through controlled punch, sync, correction, or managerial approval workflows.
+            </summary>
+        </member>
+        <member name="T:ABRESAN.Api.Controllers.V1.AuditLogsController">
+            <summary>
+            Strictly read-only API for immutable Audit Logs.
+            POST/PUT/PATCH/DELETE endpoints are intentionally prohibited by security architecture.
+            </summary>
+        </member>
+        <member name="M:ABRESAN.Api.Controllers.V1.AuthController.BootstrapGeneralManagers(ABRESAN.Application.DTOs.BootstrapGeneralManagersRequest,FluentValidation.IValidator{ABRESAN.Application.DTOs.BootstrapGeneralManagersRequest},System.String,System.Threading.CancellationToken)">
+            <summary>
+            Controlled one-time creation of 1 to 3 independent General Manager accounts.
+            Requires X-Bootstrap-Secret matching Bootstrap:SetupSecret configured outside source code.
+            </summary>
+        </member>
+        <!-- Badly formed XML comment ignored for member "M:ABRESAN.Api.Controllers.V1.EmployeesController.TerminateEmployee(System.Guid,ABRESAN.Application.DTOs.TerminateEmployeeRequest,FluentValidation.IValidator{ABRESAN.Application.DTOs.TerminateEmployeeRequest},System.Threading.CancellationToken)" -->
+        <member name="T:ABRESAN.Api.Middleware.IdempotencyMiddleware">
+            <summary>
+            Supports optional Idempotency-Key header on state-changing POST/PUT endpoints so mobile clients
+            retrying over unstable factory Wi-Fi do not create duplicate records.
+            </summary>
+        </member>
+    </members>
+</doc>

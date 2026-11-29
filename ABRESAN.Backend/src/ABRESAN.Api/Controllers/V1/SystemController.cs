@@ -56,7 +56,9 @@ public sealed class SystemController : ControllerBase
     [ProducesResponseType(typeof(NetworkDiagnosticsDto), StatusCodes.Status200OK)]
     public IActionResult EvaluateCurrentNetwork()
     {
-        var forwarded = HttpContext.Request.Headers["X-Forwarded-For"].FirstOrDefault();
+        var forwarded = HttpContext.Request.Headers.TryGetValue("X-Forwarded-For", out var xffValues)
+            ? string.Join(",", xffValues.Where(v => !string.IsNullOrWhiteSpace(v)))
+            : null;
         var eval = _networkPolicy.Evaluate(HttpContext.Connection.RemoteIpAddress, forwarded);
 
         return Ok(new NetworkDiagnosticsDto(

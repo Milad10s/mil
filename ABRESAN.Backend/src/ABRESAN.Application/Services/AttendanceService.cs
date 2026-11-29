@@ -430,298 +430,350 @@ public sealed class AttendanceService
         var now = _clock.UtcNow;
         var orderedItems = request.Events
             .OrderBy(e => e.DeviceClaimedAtUtc)
+            .ThenBy(e => e.EventType)
             .ToList();
 
         var results = new List<OfflineAttendanceSyncItemResult>(orderedItems.Count);
+        var incompleteFlagAudits = new List<AuditEntryInput>();
         var syncedCount = 0;
         var duplicateCount = 0;
         var rejectedCount = 0;
 
-        var txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
+        Result txResult;
+        try
         {
-            results.Clear();
-            syncedCount = 0;
-            duplicateCount = 0;
-            rejectedCount = 0;
-
-            await _db.AcquireEmployeeAttendanceLockAsync(employee.Id, innerCt);
-
-            foreach (var item in orderedItems)
+            txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                var clientEventId = item.ClientEventId.Trim();
-                var idempotencyKey = item.IdempotencyKey.Trim();
-                var claimedUtc = item.DeviceClaimedAtUtc.ToUniversalTime();
+                results.Clear();
+                incompleteFlagAudits.Clear();
+                syncedCount = 0;
+                duplicateCount = 0;
+                rejectedCount = 0;
 
-                // 1. Deduplication check against prior sync records for this employee.
-                var existingSync = await _db.AttendanceSyncRecords
-                    .Include(s => s.AttendanceEvent)
-                    .FirstOrDefaultAsync(s =>
-                        s.EmployeeId == employee.Id &&
-                        s.ClientEventId == clientEventId,
-                        innerCt);
+                await _db.AcquireEmployeeAttendanceLockAsync(employee.Id, innerCt);
 
-                if (existingSync is not null)
+                foreach (var item in orderedItems)
                 {
-                    existingSync.AttemptCount += 1;
-                    existingSync.LastAttemptAtUtc = now;
-                    existingSync.UpdatedAtUtc = now;
+                    var clientEventId = item.ClientEventId.Trim();
+                    var idempotencyKey = item.IdempotencyKey.Trim();
+                    var claimedUtc = item.DeviceClaimedAtUtc.ToUniversalTime();
 
-                    duplicateCount++;
-                    results.Add(new OfflineAttendanceSyncItemResult(
-                        ClientEventId: clientEventId,
-                        IdempotencyKey: idempotencyKey,
-                        EventType: item.EventType,
-                        SyncStatus: AttendanceSyncStatus.DuplicateIgnored,
-                        IsDuplicate: true,
-                        AttemptCount: existingSync.AttemptCount,
-                        DeviceClaimedAtUtc: existingSync.DeviceClaimedAtUtc,
-                        DeviceClaimedAtIran: IranTimeZoneHelper.FormatIranDisplay(existingSync.DeviceClaimedAtUtc)!,
-                        ServerReceivedAtUtc: existingSync.ServerReceivedAtUtc,
-                        ServerReceivedAtIran: IranTimeZoneHelper.FormatIranDisplay(existingSync.ServerReceivedAtUtc)!,
-                        AttendanceRecordId: existingSync.AttendanceEvent?.AttendanceRecordId,
-                        AttendanceEventId: existingSync.AttendanceEventId,
-                        RejectionReason: existingSync.RejectionReason));
-                    continue;
-                }
+                    // 1. Deduplication check against prior sync records for this employee.
+                    var existingSync = await _db.AttendanceSyncRecords
+                        .Include(s => s.AttendanceEvent)
+                        .FirstOrDefaultAsync(s =>
+                            s.EmployeeId == employee.Id &&
+                            s.ClientEventId == clientEventId,
+                            innerCt);
 
-                // 2. Also check if already recorded online with the same ClientEventId or IdempotencyKey.
-                var existingEvent = await _db.AttendanceEvents
-                    .FirstOrDefaultAsync(e =>
-                        e.EmployeeId == employee.Id &&
-                        (e.ClientEventId == clientEventId || e.IdempotencyKey == idempotencyKey),
-                        innerCt);
+                    if (existingSync is not null)
+                    {
+                        existingSync.AttemptCount += 1;
+                        existingSync.LastAttemptAtUtc = now;
+                        existingSync.UpdatedAtUtc = now;
 
-                if (existingEvent is not null)
-                {
-                    var dupSync = new AttendanceSyncRecord
+                        duplicateCount++;
+                        results.Add(new OfflineAttendanceSyncItemResult(
+                            ClientEventId: clientEventId,
+                            IdempotencyKey: idempotencyKey,
+                            EventType: item.EventType,
+                            SyncStatus: AttendanceSyncStatus.DuplicateIgnored,
+                            IsDuplicate: true,
+                            AttemptCount: existingSync.AttemptCount,
+                            DeviceClaimedAtUtc: existingSync.DeviceClaimedAtUtc,
+                            DeviceClaimedAtIran: IranTimeZoneHelper.FormatIranDisplay(existingSync.DeviceClaimedAtUtc)!,
+                            ServerReceivedAtUtc: existingSync.ServerReceivedAtUtc,
+                            ServerReceivedAtIran: IranTimeZoneHelper.FormatIranDisplay(existingSync.ServerReceivedAtUtc)!,
+                            AttendanceRecordId: existingSync.AttendanceEvent?.AttendanceRecordId,
+                            AttendanceEventId: existingSync.AttendanceEventId,
+                            RejectionReason: existingSync.RejectionReason));
+                        continue;
+                    }
+
+                    // 2. Also check if already recorded online with the same ClientEventId or IdempotencyKey.
+                    var existingEvent = await _db.AttendanceEvents
+                        .FirstOrDefaultAsync(e =>
+                            e.EmployeeId == employee.Id &&
+                            (e.ClientEventId == clientEventId || e.IdempotencyKey == idempotencyKey),
+                            innerCt);
+
+                    if (existingEvent is not null)
+                    {
+                        var dupSync = new AttendanceSyncRecord
+                        {
+                            EmployeeId = employee.Id,
+                            AttendanceDeviceId = existingEvent.AttendanceDeviceId,
+                            AttendanceEventId = existingEvent.Id,
+                            ClientEventId = clientEventId,
+                            IdempotencyKey = idempotencyKey,
+                            EventType = item.EventType,
+                            DeviceClaimedAtUtc = claimedUtc,
+                            ServerReceivedAtUtc = now,
+                            SyncStatus = AttendanceSyncStatus.DuplicateIgnored,
+                            AttemptCount = 2,
+                            LastAttemptAtUtc = now,
+                            NetworkZoneAtSync = network.Zone,
+                            ResolvedClientIpAtSync = network.ResolvedClientIp?.ToString(),
+                            RequestId = _currentUser.RequestId,
+                            CreatedAtUtc = now
+                        };
+
+                        _db.AttendanceSyncRecords.Add(dupSync);
+                        duplicateCount++;
+
+                        results.Add(new OfflineAttendanceSyncItemResult(
+                            ClientEventId: clientEventId,
+                            IdempotencyKey: idempotencyKey,
+                            EventType: item.EventType,
+                            SyncStatus: AttendanceSyncStatus.DuplicateIgnored,
+                            IsDuplicate: true,
+                            AttemptCount: 2,
+                            DeviceClaimedAtUtc: claimedUtc,
+                            DeviceClaimedAtIran: IranTimeZoneHelper.FormatIranDisplay(claimedUtc)!,
+                            ServerReceivedAtUtc: now,
+                            ServerReceivedAtIran: IranTimeZoneHelper.FormatIranDisplay(now)!,
+                            AttendanceRecordId: existingEvent.AttendanceRecordId,
+                            AttendanceEventId: existingEvent.Id,
+                            RejectionReason: null));
+                        continue;
+                    }
+
+                    // 3. Validate claimed timestamp bounds & verification readiness.
+                    string? rejectionReason = null;
+                    var verificationCheck = EvaluateVerificationMethod(item.VerificationMethod);
+                    if (verificationCheck.IsFailure)
+                    {
+                        rejectionReason = verificationCheck.Error.Message;
+                    }
+                    else if (item.DeviceClaimedAtUtc == default)
+                    {
+                        rejectionReason = "زمان ادعایی دستگاه نامعتبر است و قابل پذیرش نیست.";
+                    }
+                    else if (claimedUtc > now.AddMinutes(5))
+                    {
+                        rejectionReason = "زمان ادعایی دستگاه در آینده است و قابل پذیرش نیست.";
+                    }
+                    else if (claimedUtc < now.AddDays(-_options.MaxOfflineEventAgeDays))
+                    {
+                        rejectionReason = $"زمان ادعایی رویداد آفلاین قدیمی‌تر از حد مجاز ({_options.MaxOfflineEventAgeDays} روز) است.";
+                    }
+
+                    AttendanceDevice? device = null;
+                    if (rejectionReason is null)
+                    {
+                        var deviceResult = await ResolveAuthorizedDeviceAsync(item.DeviceCode, now, innerCt);
+                        if (deviceResult.IsFailure)
+                        {
+                            rejectionReason = deviceResult.Error.Message;
+                        }
+                        else
+                        {
+                            device = deviceResult.Value;
+                        }
+                    }
+
+                    // 4. Duplicate punch cooldown enforcement for offline events of the same type.
+                    if (rejectionReason is null && _options.DuplicatePunchCooldownSeconds > 0)
+                    {
+                        var cooldownWindowStart = claimedUtc.AddSeconds(-_options.DuplicatePunchCooldownSeconds);
+                        var cooldownWindowEnd = claimedUtc.AddSeconds(_options.DuplicatePunchCooldownSeconds);
+
+                        var withinCooldown = await _db.AttendanceEvents.AnyAsync(e =>
+                            e.EmployeeId == employee.Id &&
+                            e.EventType == item.EventType &&
+                            (e.DeviceClaimedAtUtc ?? e.ServerRecordedAtUtc) > cooldownWindowStart &&
+                            (e.DeviceClaimedAtUtc ?? e.ServerRecordedAtUtc) < cooldownWindowEnd,
+                            innerCt);
+
+                        if (withinCooldown)
+                        {
+                            rejectionReason = $"فاصله زمانی با آخرین ثبت مشابه کمتر از {_options.DuplicatePunchCooldownSeconds} ثانیه است.";
+                        }
+                    }
+
+                    AttendanceRecord? linkedRecord = null;
+                    AttendanceEvent? createdEvent = null;
+
+                    if (rejectionReason is null)
+                    {
+                        var claimedDateIran = IranTimeZoneHelper.GetIranDate(claimedUtc);
+                        var openRecord = await _db.AttendanceRecords
+                            .Where(r => r.EmployeeId == employee.Id && r.Status == AttendanceRecordStatus.Open)
+                            .OrderByDescending(r => r.CheckInUtc)
+                            .FirstOrDefaultAsync(innerCt);
+
+                        if (item.EventType == AttendanceEventType.CheckIn)
+                        {
+                            if (openRecord is not null)
+                            {
+                                if (IsRecordOverdueForIncomplete(openRecord, claimedUtc, claimedDateIran))
+                                {
+                                    FlagRecordAsIncomplete(openRecord, now);
+                                    await _db.SaveChangesAsync(innerCt);
+                                    incompleteFlagAudits.Add(BuildIncompleteFlagAudit(employee, openRecord, now));
+                                }
+                                else
+                                {
+                                    rejectionReason = "ورود باز قبلی هنوز بسته نشده است؛ امکان ثبت ورود آفلاین تکراری وجود ندارد.";
+                                }
+                            }
+
+                            if (rejectionReason is null)
+                            {
+                                linkedRecord = new AttendanceRecord
+                                {
+                                    EmployeeId = employee.Id,
+                                    AttendanceDateIran = claimedDateIran,
+                                    CheckInUtc = claimedUtc,
+                                    CheckInClaimedDeviceUtc = claimedUtc,
+                                    Status = AttendanceRecordStatus.Open,
+                                    SourceType = AttendanceSourceType.OfflineMobileSync,
+                                    SyncStatus = AttendanceSyncStatus.SyncedFromOffline,
+                                    ShiftLinkStatus = ShiftLinkStatus.Unassigned,
+                                    ShiftEvaluationNote = DefaultUnassignedShiftNote,
+                                    CreatedAtUtc = now
+                                };
+                                _db.AttendanceRecords.Add(linkedRecord);
+
+                                createdEvent = CreateAttendanceEvent(
+                                    linkedRecord,
+                                    employee.Id,
+                                    device,
+                                    AttendanceEventType.CheckIn,
+                                    AttendanceSourceType.OfflineMobileSync,
+                                    clientEventId,
+                                    idempotencyKey,
+                                    serverRecordedAtUtc: now,
+                                    deviceClaimedAtUtc: claimedUtc,
+                                    network,
+                                    item.VerificationMethod,
+                                    verificationCheck.Value,
+                                    AttendanceSyncStatus.SyncedFromOffline,
+                                    item.Notes);
+                                _db.AttendanceEvents.Add(createdEvent);
+                            }
+                        }
+                        else
+                        {
+                            if (openRecord is null)
+                            {
+                                rejectionReason = "ورود فعالی برای ثبت خروج آفلاین یافت نشد.";
+                            }
+                            else if (openRecord.CheckInUtc.HasValue && claimedUtc <= openRecord.CheckInUtc.Value)
+                            {
+                                rejectionReason = "زمان خروج آفلاین نمی‌تواند پیش از زمان ورود یا برابر با آن باشد.";
+                            }
+                            else if (IsRecordOverdueForIncomplete(openRecord, claimedUtc, claimedDateIran))
+                            {
+                                // Do not silently auto-close a stale overdue open record during offline checkout.
+                                FlagRecordAsIncomplete(openRecord, now);
+                                await _db.SaveChangesAsync(innerCt);
+                                incompleteFlagAudits.Add(BuildIncompleteFlagAudit(employee, openRecord, now));
+                                rejectionReason = "به دلیل گذشت بیش از حد مجاز از زمان ورود، تردد قبلی به عنوان تردد ناقص علامت‌گذاری شد و نیازمند بررسی مدیر کل است.";
+                            }
+                            else
+                            {
+                                openRecord.CheckOutUtc = claimedUtc;
+                                openRecord.CheckOutClaimedDeviceUtc = claimedUtc;
+                                openRecord.Status = AttendanceRecordStatus.Completed;
+                                openRecord.SyncStatus = AttendanceSyncStatus.SyncedFromOffline;
+                                openRecord.UpdatedAtUtc = now;
+                                linkedRecord = openRecord;
+
+                                createdEvent = CreateAttendanceEvent(
+                                    openRecord,
+                                    employee.Id,
+                                    device,
+                                    AttendanceEventType.CheckOut,
+                                    AttendanceSourceType.OfflineMobileSync,
+                                    clientEventId,
+                                    idempotencyKey,
+                                    serverRecordedAtUtc: now,
+                                    deviceClaimedAtUtc: claimedUtc,
+                                    network,
+                                    item.VerificationMethod,
+                                    verificationCheck.Value,
+                                    AttendanceSyncStatus.SyncedFromOffline,
+                                    item.Notes);
+                                _db.AttendanceEvents.Add(createdEvent);
+                            }
+                        }
+                    }
+
+                    var syncStatus = rejectionReason is null
+                        ? AttendanceSyncStatus.SyncedFromOffline
+                        : AttendanceSyncStatus.SyncRejected;
+
+                    var syncRecord = new AttendanceSyncRecord
                     {
                         EmployeeId = employee.Id,
-                        AttendanceDeviceId = existingEvent.AttendanceDeviceId,
-                        AttendanceEventId = existingEvent.Id,
+                        AttendanceDeviceId = device?.Id,
+                        AttendanceEvent = createdEvent,
                         ClientEventId = clientEventId,
                         IdempotencyKey = idempotencyKey,
                         EventType = item.EventType,
                         DeviceClaimedAtUtc = claimedUtc,
                         ServerReceivedAtUtc = now,
-                        SyncStatus = AttendanceSyncStatus.DuplicateIgnored,
-                        AttemptCount = 2,
+                        SyncStatus = syncStatus,
+                        AttemptCount = 1,
                         LastAttemptAtUtc = now,
+                        RejectionReason = rejectionReason,
                         NetworkZoneAtSync = network.Zone,
                         ResolvedClientIpAtSync = network.ResolvedClientIp?.ToString(),
                         RequestId = _currentUser.RequestId,
                         CreatedAtUtc = now
                     };
 
-                    _db.AttendanceSyncRecords.Add(dupSync);
-                    duplicateCount++;
+                    _db.AttendanceSyncRecords.Add(syncRecord);
+
+                    // Flush per-item inside the transaction so subsequent items in the same batch see open/closed state and deduplication!
+                    await _db.SaveChangesAsync(innerCt);
+
+                    if (syncStatus == AttendanceSyncStatus.SyncedFromOffline)
+                    {
+                        syncedCount++;
+                    }
+                    else
+                    {
+                        rejectedCount++;
+                    }
 
                     results.Add(new OfflineAttendanceSyncItemResult(
                         ClientEventId: clientEventId,
                         IdempotencyKey: idempotencyKey,
                         EventType: item.EventType,
-                        SyncStatus: AttendanceSyncStatus.DuplicateIgnored,
-                        IsDuplicate: true,
-                        AttemptCount: 2,
+                        SyncStatus: syncStatus,
+                        IsDuplicate: false,
+                        AttemptCount: 1,
                         DeviceClaimedAtUtc: claimedUtc,
                         DeviceClaimedAtIran: IranTimeZoneHelper.FormatIranDisplay(claimedUtc)!,
                         ServerReceivedAtUtc: now,
                         ServerReceivedAtIran: IranTimeZoneHelper.FormatIranDisplay(now)!,
-                        AttendanceRecordId: existingEvent.AttendanceRecordId,
-                        AttendanceEventId: existingEvent.Id,
-                        RejectionReason: null));
-                    continue;
+                        AttendanceRecordId: linkedRecord?.Id,
+                        AttendanceEventId: createdEvent?.Id,
+                        RejectionReason: rejectionReason));
                 }
 
-                // 3. Validate claimed timestamp bounds & verification readiness.
-                string? rejectionReason = null;
-                var verificationCheck = EvaluateVerificationMethod(item.VerificationMethod);
-                if (verificationCheck.IsFailure)
-                {
-                    rejectionReason = verificationCheck.Error.Message;
-                }
-                else if (claimedUtc > now.AddMinutes(5))
-                {
-                    rejectionReason = "زمان ادعایی دستگاه در آینده است و قابل پذیرش نیست.";
-                }
-                else if (claimedUtc < now.AddDays(-_options.MaxOfflineEventAgeDays))
-                {
-                    rejectionReason = $"زمان ادعایی رویداد آفلاین قدیمی‌تر از حد مجاز ({_options.MaxOfflineEventAgeDays} روز) است.";
-                }
-
-                AttendanceDevice? device = null;
-                if (rejectionReason is null)
-                {
-                    var deviceResult = await ResolveAuthorizedDeviceAsync(item.DeviceCode, now, innerCt);
-                    if (deviceResult.IsFailure)
-                    {
-                        rejectionReason = deviceResult.Error.Message;
-                    }
-                    else
-                    {
-                        device = deviceResult.Value;
-                    }
-                }
-
-                AttendanceRecord? linkedRecord = null;
-                AttendanceEvent? createdEvent = null;
-
-                if (rejectionReason is null)
-                {
-                    var serverDateIran = IranTimeZoneHelper.GetIranDate(now);
-                    var openRecord = await _db.AttendanceRecords
-                        .Where(r => r.EmployeeId == employee.Id && r.Status == AttendanceRecordStatus.Open)
-                        .OrderByDescending(r => r.CheckInUtc)
-                        .FirstOrDefaultAsync(innerCt);
-
-                    if (item.EventType == AttendanceEventType.CheckIn)
-                    {
-                        if (openRecord is not null)
-                        {
-                            if (IsRecordOverdueForIncomplete(openRecord, now, serverDateIran))
-                            {
-                                FlagRecordAsIncomplete(openRecord, now);
-                                await _db.SaveChangesAsync(innerCt);
-                            }
-                            else
-                            {
-                                rejectionReason = "ورود باز قبلی هنوز بسته نشده است؛ امکان ثبت ورود آفلاین تکراری وجود ندارد.";
-                            }
-                        }
-
-                        if (rejectionReason is null)
-                        {
-                            linkedRecord = new AttendanceRecord
-                            {
-                                EmployeeId = employee.Id,
-                                AttendanceDateIran = serverDateIran,
-                                CheckInUtc = now,
-                                CheckInClaimedDeviceUtc = claimedUtc,
-                                Status = AttendanceRecordStatus.Open,
-                                SourceType = AttendanceSourceType.OfflineMobileSync,
-                                SyncStatus = AttendanceSyncStatus.SyncedFromOffline,
-                                ShiftLinkStatus = ShiftLinkStatus.Unassigned,
-                                ShiftEvaluationNote = DefaultUnassignedShiftNote,
-                                CreatedAtUtc = now
-                            };
-                            _db.AttendanceRecords.Add(linkedRecord);
-
-                            createdEvent = CreateAttendanceEvent(
-                                linkedRecord,
-                                employee.Id,
-                                device,
-                                AttendanceEventType.CheckIn,
-                                AttendanceSourceType.OfflineMobileSync,
-                                clientEventId,
-                                idempotencyKey,
-                                serverRecordedAtUtc: now,
-                                deviceClaimedAtUtc: claimedUtc,
-                                network,
-                                item.VerificationMethod,
-                                verificationCheck.Value,
-                                AttendanceSyncStatus.SyncedFromOffline,
-                                item.Notes);
-                            _db.AttendanceEvents.Add(createdEvent);
-                        }
-                    }
-                    else
-                    {
-                        if (openRecord is null)
-                        {
-                            rejectionReason = "ورود فعالی برای ثبت خروج آفلاین یافت نشد.";
-                        }
-                        else if (openRecord.CheckInUtc.HasValue && now < openRecord.CheckInUtc.Value)
-                        {
-                            rejectionReason = "زمان دریافت سرور برای خروج نمی‌تواند پیش از زمان ورود باشد.";
-                        }
-                        else
-                        {
-                            openRecord.CheckOutUtc = now;
-                            openRecord.CheckOutClaimedDeviceUtc = claimedUtc;
-                            openRecord.Status = AttendanceRecordStatus.Completed;
-                            openRecord.SyncStatus = AttendanceSyncStatus.SyncedFromOffline;
-                            openRecord.UpdatedAtUtc = now;
-                            linkedRecord = openRecord;
-
-                            createdEvent = CreateAttendanceEvent(
-                                openRecord,
-                                employee.Id,
-                                device,
-                                AttendanceEventType.CheckOut,
-                                AttendanceSourceType.OfflineMobileSync,
-                                clientEventId,
-                                idempotencyKey,
-                                serverRecordedAtUtc: now,
-                                deviceClaimedAtUtc: claimedUtc,
-                                network,
-                                item.VerificationMethod,
-                                verificationCheck.Value,
-                                AttendanceSyncStatus.SyncedFromOffline,
-                                item.Notes);
-                            _db.AttendanceEvents.Add(createdEvent);
-                        }
-                    }
-                }
-
-                var syncStatus = rejectionReason is null
-                    ? AttendanceSyncStatus.SyncedFromOffline
-                    : AttendanceSyncStatus.SyncRejected;
-
-                var syncRecord = new AttendanceSyncRecord
-                {
-                    EmployeeId = employee.Id,
-                    AttendanceDeviceId = device?.Id,
-                    AttendanceEvent = createdEvent,
-                    ClientEventId = clientEventId,
-                    IdempotencyKey = idempotencyKey,
-                    EventType = item.EventType,
-                    DeviceClaimedAtUtc = claimedUtc,
-                    ServerReceivedAtUtc = now,
-                    SyncStatus = syncStatus,
-                    AttemptCount = 1,
-                    LastAttemptAtUtc = now,
-                    RejectionReason = rejectionReason,
-                    NetworkZoneAtSync = network.Zone,
-                    ResolvedClientIpAtSync = network.ResolvedClientIp?.ToString(),
-                    RequestId = _currentUser.RequestId,
-                    CreatedAtUtc = now
-                };
-
-                _db.AttendanceSyncRecords.Add(syncRecord);
-
-                // Flush per-item inside the transaction so subsequent items in the same batch see open/closed state and deduplication!
-                await _db.SaveChangesAsync(innerCt);
-
-                if (syncStatus == AttendanceSyncStatus.SyncedFromOffline)
-                {
-                    syncedCount++;
-                }
-                else
-                {
-                    rejectedCount++;
-                }
-
-                results.Add(new OfflineAttendanceSyncItemResult(
-                    ClientEventId: clientEventId,
-                    IdempotencyKey: idempotencyKey,
-                    EventType: item.EventType,
-                    SyncStatus: syncStatus,
-                    IsDuplicate: false,
-                    AttemptCount: 1,
-                    DeviceClaimedAtUtc: claimedUtc,
-                    DeviceClaimedAtIran: IranTimeZoneHelper.FormatIranDisplay(claimedUtc)!,
-                    ServerReceivedAtUtc: now,
-                    ServerReceivedAtIran: IranTimeZoneHelper.FormatIranDisplay(now)!,
-                    AttendanceRecordId: linkedRecord?.Id,
-                    AttendanceEventId: createdEvent?.Id,
-                    RejectionReason: rejectionReason));
-            }
-
-            return Result.Success();
-        }, ct);
+                return Result.Success();
+            }, ct);
+        }
+        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
+        {
+            return Result.Failure<OfflineAttendanceSyncResponse>(
+                new Error(
+                    "attendance.sync_concurrency_conflict",
+                    "تداخل هم‌زمانی در همگام‌سازی رویدادهای آفلاین رخ داد؛ لطفاً درخواست همگام‌سازی را مجدداً ارسال کنید.",
+                    ErrorType.Conflict));
+        }
 
         if (txResult.IsFailure)
         {
             return Result.Failure<OfflineAttendanceSyncResponse>(txResult.Error);
+        }
+
+        foreach (var incompleteAudit in incompleteFlagAudits)
+        {
+            await _audit.WriteAsync(incompleteAudit, ct);
         }
 
         await _audit.WriteAsync(new AuditEntryInput(
@@ -821,9 +873,9 @@ public sealed class AttendanceService
                 new Error("attendance.forbidden", "مجوز مشاهده فهرست ترددهای ناقص را ندارید.", ErrorType.Forbidden));
         }
 
-        // Proactively detect & flag overdue open check-ins as Incomplete (NEVER auto-complete or delete).
-        await DetectAndFlagOverdueOpenRecordsAsync(ct);
-
+        // Strictly read-only: NEVER mutate database state during HTTP GET.
+        // Overdue open records within caller's scope are projected as Incomplete for review;
+        // persisting the Incomplete status is exclusively handled by POST /api/v1/attendance/incomplete/detect.
         return await QueryRecordsInternalAsync(
             pagination,
             forcedEmployeeId: null,
@@ -834,6 +886,80 @@ public sealed class AttendanceService
             status: null,
             onlyIncomplete: true,
             ct: ct);
+    }
+
+    public async Task<Result<IncompleteAttendanceDetectionResponse>> DetectIncompleteAttendanceAsync(
+        CancellationToken ct = default)
+    {
+        var managerGate = await EnforceGeneralManagerApprovalGateAsync("ATTENDANCE_INCOMPLETE_DETECT", "batch", ct);
+        if (managerGate.IsFailure)
+        {
+            return Result.Failure<IncompleteAttendanceDetectionResponse>(managerGate.Error);
+        }
+
+        var now = _clock.UtcNow;
+        var todayIran = IranTimeZoneHelper.GetIranDate(now);
+        var thresholdCutoff = now.AddHours(-_options.IncompleteThresholdHours);
+        var flaggedIds = new List<Guid>();
+        var auditsToWrite = new List<AuditEntryInput>();
+
+        Result txResult;
+        try
+        {
+            txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
+            {
+                flaggedIds.Clear();
+                auditsToWrite.Clear();
+
+                var overdueRecords = await _db.AttendanceRecords
+                    .Include(r => r.Employee)
+                    .Where(r =>
+                        r.Status == AttendanceRecordStatus.Open &&
+                        r.CheckOutUtc == null &&
+                        ((r.CheckInUtc.HasValue && r.CheckInUtc.Value <= thresholdCutoff) ||
+                         (!r.CheckInUtc.HasValue && r.AttendanceDateIran < todayIran)))
+                    .ToListAsync(innerCt);
+
+                if (overdueRecords.Count == 0)
+                {
+                    return Result.Success();
+                }
+
+                foreach (var record in overdueRecords)
+                {
+                    FlagRecordAsIncomplete(record, now);
+                    flaggedIds.Add(record.Id);
+                    auditsToWrite.Add(BuildIncompleteFlagAudit(record.Employee, record, now));
+                }
+
+                await _db.SaveChangesAsync(innerCt);
+                return Result.Success();
+            }, ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Result.Failure<IncompleteAttendanceDetectionResponse>(
+                new Error(
+                    "attendance.concurrency_conflict",
+                    "به‌روزرسانی ترددهای ناقص به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً تلاش کنید.",
+                    ErrorType.Conflict));
+        }
+
+        if (txResult.IsFailure)
+        {
+            return Result.Failure<IncompleteAttendanceDetectionResponse>(txResult.Error);
+        }
+
+        foreach (var audit in auditsToWrite)
+        {
+            await _audit.WriteAsync(audit, ct);
+        }
+
+        return Result.Success(new IncompleteAttendanceDetectionResponse(
+            FlaggedCount: flaggedIds.Count,
+            FlaggedRecordIds: flaggedIds,
+            DetectedAtUtc: now,
+            DetectedAtIran: IranTimeZoneHelper.FormatIranDisplay(now)!));
     }
 
     public async Task<Result<AttendanceRecordDetailDto>> GetAttendanceRecordByIdAsync(
@@ -874,109 +1000,137 @@ public sealed class AttendanceService
         }
 
         var employee = employeeResult.Value!;
+        AuditEntryInput? auditToWrite = null;
 
-        var record = await _db.AttendanceRecords
-            .Include(r => r.Employee)
-            .FirstOrDefaultAsync(r => r.Id == request.AttendanceRecordId, ct);
-
-        if (record is null)
+        Result<AttendanceCorrectionRequestDto> txResult;
+        try
         {
-            return Result.Failure<AttendanceCorrectionRequestDto>(
-                new Error("attendance.not_found", "رکورد تردد مورد نظر یافت نشد.", ErrorType.NotFound));
-        }
+            txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
+            {
+                auditToWrite = null;
+                await _db.AcquireEmployeeAttendanceLockAsync(employee.Id, innerCt);
 
-        // Strict employee isolation: an employee can ONLY request correction on their OWN attendance record.
-        if (record.EmployeeId != employee.Id)
-        {
-            await _audit.WriteAsync(new AuditEntryInput(
-                ActionType: "ATTENDANCE_CORRECTION_FORBIDDEN_OTHER_EMPLOYEE",
-                EntityName: nameof(AttendanceCorrectionRequest),
-                RecordId: record.Id.ToString(),
-                NewValues: new
+                var record = await _db.AttendanceRecords
+                    .Include(r => r.Employee)
+                    .FirstOrDefaultAsync(r => r.Id == request.AttendanceRecordId, innerCt);
+
+                if (record is null)
                 {
-                    AttemptedByEmployeeId = employee.Id,
-                    TargetEmployeeId = record.EmployeeId,
-                    TargetRecordId = record.Id
-                },
-                Reason: "تلاش برای ثبت درخواست اصلاح روی رکورد تردد کارمند دیگر مسدود شد.",
-                IsSecurityEvent: true,
-                StatusCode: 403), ct);
+                    return Result.Failure<AttendanceCorrectionRequestDto>(
+                        new Error("attendance.not_found", "رکورد تردد مورد نظر یافت نشد.", ErrorType.NotFound));
+                }
 
-            return Result.Failure<AttendanceCorrectionRequestDto>(
-                new Error("attendance.correction_own_record_only", "کارمند فقط مجاز به ثبت درخواست اصلاح برای ترددهای خود است.", ErrorType.Forbidden));
+                // Strict employee isolation: an employee can ONLY request correction on their OWN attendance record.
+                if (record.EmployeeId != employee.Id)
+                {
+                    auditToWrite = new AuditEntryInput(
+                        ActionType: "ATTENDANCE_CORRECTION_FORBIDDEN_OTHER_EMPLOYEE",
+                        EntityName: nameof(AttendanceCorrectionRequest),
+                        RecordId: record.Id.ToString(),
+                        NewValues: new
+                        {
+                            AttemptedByEmployeeId = employee.Id,
+                            TargetEmployeeId = record.EmployeeId,
+                            TargetRecordId = record.Id
+                        },
+                        Reason: "تلاش برای ثبت درخواست اصلاح روی رکورد تردد کارمند دیگر مسدود شد.",
+                        IsSecurityEvent: true,
+                        StatusCode: 403);
+
+                    return Result.Failure<AttendanceCorrectionRequestDto>(
+                        new Error("attendance.correction_own_record_only", "کارمند فقط مجاز به ثبت درخواست اصلاح برای ترددهای خود است.", ErrorType.Forbidden));
+                }
+
+                if (record.Status == AttendanceRecordStatus.Rejected)
+                {
+                    return Result.Failure<AttendanceCorrectionRequestDto>(
+                        new Error("attendance.correction_rejected_record", "برای رکورد رد شده امکان ثبت درخواست اصلاح وجود ندارد.", ErrorType.Conflict));
+                }
+
+                var hasPending = await _db.AttendanceCorrectionRequests.AnyAsync(
+                    c => c.AttendanceRecordId == record.Id && c.Status == AttendanceCorrectionStatus.Pending,
+                    innerCt);
+
+                if (hasPending)
+                {
+                    return Result.Failure<AttendanceCorrectionRequestDto>(
+                        new Error("attendance.correction_already_pending", "یک درخواست اصلاح در انتظار بررسی برای این رکورد ثبت شده است.", ErrorType.Conflict));
+                }
+
+                var effectiveCheckIn = request.ProposedCheckInUtc?.ToUniversalTime() ?? record.CheckInUtc;
+                var effectiveCheckOut = request.ProposedCheckOutUtc?.ToUniversalTime() ?? record.CheckOutUtc;
+
+                if (effectiveCheckIn.HasValue && effectiveCheckOut.HasValue && effectiveCheckOut.Value <= effectiveCheckIn.Value)
+                {
+                    return Result.Failure<AttendanceCorrectionRequestDto>(
+                        new Error("attendance.invalid_time_range", "زمان خروج پیشنهادی باید بعد از زمان ورود باشد.", ErrorType.Validation));
+                }
+
+                var now = _clock.UtcNow;
+                var correction = new AttendanceCorrectionRequest
+                {
+                    AttendanceRecordId = record.Id,
+                    EmployeeId = employee.Id,
+                    RequestedByUserId = _currentUser.UserId!.Value,
+                    OriginalCheckInUtc = record.CheckInUtc,
+                    OriginalCheckOutUtc = record.CheckOutUtc,
+                    ProposedCheckInUtc = request.ProposedCheckInUtc?.ToUniversalTime(),
+                    ProposedCheckOutUtc = request.ProposedCheckOutUtc?.ToUniversalTime(),
+                    Reason = request.Reason.Trim(),
+                    Status = AttendanceCorrectionStatus.Pending,
+                    RequestedAtUtc = now,
+                    CreatedAtUtc = now
+                };
+
+                _db.AttendanceCorrectionRequests.Add(correction);
+                await _db.SaveChangesAsync(innerCt);
+
+                auditToWrite = new AuditEntryInput(
+                    ActionType: "ATTENDANCE_CORRECTION_REQUESTED",
+                    EntityName: nameof(AttendanceCorrectionRequest),
+                    RecordId: correction.Id.ToString(),
+                    OldValues: new
+                    {
+                        record.CheckInUtc,
+                        record.CheckOutUtc,
+                        Status = record.Status.ToString()
+                    },
+                    NewValues: new
+                    {
+                        CorrectionRequestId = correction.Id,
+                        record.Id,
+                        EmployeeId = employee.Id,
+                        employee.PersonnelCode,
+                        correction.ProposedCheckInUtc,
+                        correction.ProposedCheckOutUtc,
+                        Status = correction.Status.ToString(),
+                        RequestId = _currentUser.RequestId
+                    },
+                    Reason: correction.Reason,
+                    StatusCode: 201);
+
+                correction.AttendanceRecord = record;
+                correction.Employee = employee;
+                return Result.Success(MapCorrectionDto(correction));
+            }, ct);
         }
-
-        if (record.Status == AttendanceRecordStatus.Rejected)
-        {
-            return Result.Failure<AttendanceCorrectionRequestDto>(
-                new Error("attendance.correction_rejected_record", "برای رکورد رد شده امکان ثبت درخواست اصلاح وجود ندارد.", ErrorType.Conflict));
-        }
-
-        var hasPending = await _db.AttendanceCorrectionRequests.AnyAsync(
-            c => c.AttendanceRecordId == record.Id && c.Status == AttendanceCorrectionStatus.Pending,
-            ct);
-
-        if (hasPending)
+        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
         {
             return Result.Failure<AttendanceCorrectionRequestDto>(
                 new Error("attendance.correction_already_pending", "یک درخواست اصلاح در انتظار بررسی برای این رکورد ثبت شده است.", ErrorType.Conflict));
         }
-
-        var effectiveCheckIn = request.ProposedCheckInUtc?.ToUniversalTime() ?? record.CheckInUtc;
-        var effectiveCheckOut = request.ProposedCheckOutUtc?.ToUniversalTime() ?? record.CheckOutUtc;
-
-        if (effectiveCheckIn.HasValue && effectiveCheckOut.HasValue && effectiveCheckOut.Value <= effectiveCheckIn.Value)
+        catch (DbUpdateConcurrencyException)
         {
             return Result.Failure<AttendanceCorrectionRequestDto>(
-                new Error("attendance.invalid_time_range", "زمان خروج پیشنهادی باید بعد از زمان ورود باشد.", ErrorType.Validation));
+                new Error("attendance.concurrency_conflict", "ثبت درخواست اصلاح به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً تلاش کنید.", ErrorType.Conflict));
         }
 
-        var now = _clock.UtcNow;
-        var correction = new AttendanceCorrectionRequest
+        if (auditToWrite is not null)
         {
-            AttendanceRecordId = record.Id,
-            EmployeeId = employee.Id,
-            RequestedByUserId = _currentUser.UserId!.Value,
-            OriginalCheckInUtc = record.CheckInUtc,
-            OriginalCheckOutUtc = record.CheckOutUtc,
-            ProposedCheckInUtc = request.ProposedCheckInUtc?.ToUniversalTime(),
-            ProposedCheckOutUtc = request.ProposedCheckOutUtc?.ToUniversalTime(),
-            Reason = request.Reason.Trim(),
-            Status = AttendanceCorrectionStatus.Pending,
-            RequestedAtUtc = now,
-            CreatedAtUtc = now
-        };
+            await _audit.WriteAsync(auditToWrite, ct);
+        }
 
-        _db.AttendanceCorrectionRequests.Add(correction);
-        await _db.SaveChangesAsync(ct);
-
-        await _audit.WriteAsync(new AuditEntryInput(
-            ActionType: "ATTENDANCE_CORRECTION_REQUESTED",
-            EntityName: nameof(AttendanceCorrectionRequest),
-            RecordId: correction.Id.ToString(),
-            OldValues: new
-            {
-                record.CheckInUtc,
-                record.CheckOutUtc,
-                Status = record.Status.ToString()
-            },
-            NewValues: new
-            {
-                CorrectionRequestId = correction.Id,
-                record.Id,
-                EmployeeId = employee.Id,
-                employee.PersonnelCode,
-                correction.ProposedCheckInUtc,
-                correction.ProposedCheckOutUtc,
-                Status = correction.Status.ToString(),
-                RequestId = _currentUser.RequestId
-            },
-            Reason: correction.Reason,
-            StatusCode: 201), ct);
-
-        correction.AttendanceRecord = record;
-        correction.Employee = employee;
-        return Result.Success(MapCorrectionDto(correction));
+        return txResult;
     }
 
     public async Task<Result<PagedResult<AttendanceCorrectionRequestDto>>> GetCorrectionRequestsAsync(
@@ -1066,138 +1220,168 @@ public sealed class AttendanceService
         var comment = request.Comment.Trim();
         AuditEntryInput? auditToWrite = null;
 
-        var txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
+        Result<AttendanceCorrectionRequestDto> txResult;
+        try
         {
-            var correction = await _db.AttendanceCorrectionRequests
-                .Include(c => c.AttendanceRecord)
-                .Include(c => c.Employee)
-                .FirstOrDefaultAsync(c => c.Id == correctionRequestId, innerCt);
-
-            if (correction is null)
+            txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                return Result.Failure<AttendanceCorrectionRequestDto>(
-                    new Error("attendance.correction_not_found", "درخواست اصلاح تردد یافت نشد.", ErrorType.NotFound));
-            }
+                auditToWrite = null;
 
-            if (correction.Status != AttendanceCorrectionStatus.Pending)
-            {
-                return Result.Failure<AttendanceCorrectionRequestDto>(
-                    new Error("attendance.correction_already_decided", "این درخواست اصلاح قبلاً توسط مدیر کل بررسی و تعیین تکلیف شده است.", ErrorType.Conflict));
-            }
+                var employeeId = await _db.AttendanceCorrectionRequests
+                    .AsNoTracking()
+                    .Where(c => c.Id == correctionRequestId)
+                    .Select(c => (Guid?)c.EmployeeId)
+                    .FirstOrDefaultAsync(innerCt);
 
-            var now = _clock.UtcNow;
-            var record = correction.AttendanceRecord;
-            var previousState = new
-            {
-                record.AttendanceDateIran,
-                record.CheckInUtc,
-                record.CheckOutUtc,
-                Status = record.Status.ToString(),
-                record.IsIncompleteFlagged
-            };
-
-            correction.Status = request.Approve
-                ? AttendanceCorrectionStatus.Approved
-                : AttendanceCorrectionStatus.Rejected;
-            correction.ReviewedByManagerUserId = _currentUser.UserId!.Value;
-            correction.ReviewedByManagerUsername = _currentUser.Username ?? "general_manager";
-            correction.ReviewedAtUtc = now;
-            correction.ManagerComment = comment;
-            correction.UpdatedAtUtc = now;
-
-            if (request.Approve)
-            {
-                if (correction.ProposedCheckInUtc.HasValue)
-                {
-                    record.CheckInUtc = correction.ProposedCheckInUtc.Value;
-                    record.AttendanceDateIran = IranTimeZoneHelper.GetIranDate(correction.ProposedCheckInUtc.Value);
-                }
-
-                if (correction.ProposedCheckOutUtc.HasValue)
-                {
-                    record.CheckOutUtc = correction.ProposedCheckOutUtc.Value;
-                }
-
-                if (record.CheckInUtc.HasValue && record.CheckOutUtc.HasValue && record.CheckOutUtc.Value <= record.CheckInUtc.Value)
+                if (!employeeId.HasValue)
                 {
                     return Result.Failure<AttendanceCorrectionRequestDto>(
-                        new Error("attendance.invalid_time_range", "زمان خروج پس از اعمال اصلاح نمی‌تواند قبل از زمان ورود باشد.", ErrorType.Conflict));
+                        new Error("attendance.correction_not_found", "درخواست اصلاح تردد یافت نشد.", ErrorType.NotFound));
                 }
 
-                record.Status = AttendanceRecordStatus.Corrected;
-                if (record.CheckInUtc.HasValue && record.CheckOutUtc.HasValue)
+                await _db.AcquireEmployeeAttendanceLockAsync(employeeId.Value, innerCt);
+
+                var correction = await _db.AttendanceCorrectionRequests
+                    .Include(c => c.AttendanceRecord)
+                    .Include(c => c.Employee)
+                    .FirstOrDefaultAsync(c => c.Id == correctionRequestId, innerCt);
+
+                if (correction is null)
                 {
-                    record.IsIncompleteFlagged = false;
+                    return Result.Failure<AttendanceCorrectionRequestDto>(
+                        new Error("attendance.correction_not_found", "درخواست اصلاح تردد یافت نشد.", ErrorType.NotFound));
                 }
 
-                record.ApprovedByManagerUserId = _currentUser.UserId.Value;
-                record.ManagerDecisionAtUtc = now;
-                record.ManagerDecisionNotes = comment;
-                record.UpdatedAtUtc = now;
-            }
-
-            var newState = new
-            {
-                record.AttendanceDateIran,
-                record.CheckInUtc,
-                record.CheckOutUtc,
-                Status = record.Status.ToString(),
-                record.IsIncompleteFlagged,
-                CorrectionStatus = correction.Status.ToString()
-            };
-
-            var review = new AttendanceReview
-            {
-                AttendanceRecordId = record.Id,
-                CorrectionRequestId = correction.Id,
-                ReviewType = AttendanceReviewType.CorrectionRequestDecision,
-                Decision = request.Approve ? AttendanceReviewDecision.Approved : AttendanceReviewDecision.Rejected,
-                ReviewerUserId = _currentUser.UserId.Value,
-                ReviewerUsername = _currentUser.Username ?? "general_manager",
-                ReviewerRoleSnapshot = string.Join(",", _currentUser.Roles),
-                Notes = comment,
-                PreviousStateJson = JsonSerializer.Serialize(previousState),
-                NewStateJson = JsonSerializer.Serialize(newState),
-                ReviewedAtUtc = now,
-                NetworkZone = network.Zone,
-                ResolvedClientIp = network.ResolvedClientIp?.ToString(),
-                RequestId = _currentUser.RequestId,
-                CreatedAtUtc = now
-            };
-
-            _db.AttendanceReviews.Add(review);
-            await _db.SaveChangesAsync(innerCt);
-
-            auditToWrite = new AuditEntryInput(
-                ActionType: request.Approve ? "ATTENDANCE_CORRECTION_APPROVED" : "ATTENDANCE_CORRECTION_REJECTED",
-                EntityName: nameof(AttendanceRecord),
-                RecordId: record.Id.ToString(),
-                OldValues: previousState,
-                NewValues: new
+                if (correction.Status != AttendanceCorrectionStatus.Pending)
                 {
-                    record.Id,
+                    return Result.Failure<AttendanceCorrectionRequestDto>(
+                        new Error("attendance.correction_already_decided", "این درخواست اصلاح قبلاً توسط مدیر کل بررسی و تعیین تکلیف شده است.", ErrorType.Conflict));
+                }
+
+                var now = _clock.UtcNow;
+                var record = correction.AttendanceRecord;
+                var previousState = new
+                {
+                    record.AttendanceDateIran,
+                    record.CheckInUtc,
+                    record.CheckOutUtc,
+                    Status = record.Status.ToString(),
+                    record.IsIncompleteFlagged
+                };
+
+                correction.Status = request.Approve
+                    ? AttendanceCorrectionStatus.Approved
+                    : AttendanceCorrectionStatus.Rejected;
+                correction.ReviewedByManagerUserId = _currentUser.UserId!.Value;
+                correction.ReviewedByManagerUsername = _currentUser.Username ?? "general_manager";
+                correction.ReviewedAtUtc = now;
+                correction.ManagerComment = comment;
+                correction.UpdatedAtUtc = now;
+
+                if (request.Approve)
+                {
+                    if (correction.ProposedCheckInUtc.HasValue)
+                    {
+                        record.CheckInUtc = correction.ProposedCheckInUtc.Value;
+                        record.AttendanceDateIran = IranTimeZoneHelper.GetIranDate(correction.ProposedCheckInUtc.Value);
+                    }
+
+                    if (correction.ProposedCheckOutUtc.HasValue)
+                    {
+                        record.CheckOutUtc = correction.ProposedCheckOutUtc.Value;
+                    }
+
+                    if (record.CheckInUtc.HasValue && record.CheckOutUtc.HasValue && record.CheckOutUtc.Value <= record.CheckInUtc.Value)
+                    {
+                        return Result.Failure<AttendanceCorrectionRequestDto>(
+                            new Error("attendance.invalid_time_range", "زمان خروج پس از اعمال اصلاح نمی‌تواند قبل از زمان ورود باشد.", ErrorType.Conflict));
+                    }
+
+                    record.Status = AttendanceRecordStatus.Corrected;
+                    if (record.CheckInUtc.HasValue && record.CheckOutUtc.HasValue)
+                    {
+                        record.IsIncompleteFlagged = false;
+                    }
+
+                    record.ApprovedByManagerUserId = _currentUser.UserId.Value;
+                    record.ManagerDecisionAtUtc = now;
+                    record.ManagerDecisionNotes = comment;
+                    record.UpdatedAtUtc = now;
+                }
+
+                var newState = new
+                {
+                    record.AttendanceDateIran,
+                    record.CheckInUtc,
+                    record.CheckOutUtc,
+                    Status = record.Status.ToString(),
+                    record.IsIncompleteFlagged,
+                    CorrectionStatus = correction.Status.ToString()
+                };
+
+                var review = new AttendanceReview
+                {
+                    AttendanceRecordId = record.Id,
                     CorrectionRequestId = correction.Id,
-                    ReviewId = review.Id,
-                    EmployeeId = correction.EmployeeId,
-                    correction.Employee.PersonnelCode,
-                    newState.AttendanceDateIran,
-                    newState.CheckInUtc,
-                    newState.CheckOutUtc,
-                    newState.Status,
-                    CorrectionStatus = correction.Status.ToString(),
-                    ReviewedByManagerUserId = _currentUser.UserId.Value,
-                    ReviewedByManagerUsername = _currentUser.Username,
+                    ReviewType = AttendanceReviewType.CorrectionRequestDecision,
+                    Decision = request.Approve ? AttendanceReviewDecision.Approved : AttendanceReviewDecision.Rejected,
+                    ReviewerUserId = _currentUser.UserId.Value,
+                    ReviewerUsername = _currentUser.Username ?? "general_manager",
+                    ReviewerRoleSnapshot = string.Join(",", _currentUser.Roles),
+                    Notes = comment,
+                    PreviousStateJson = JsonSerializer.Serialize(previousState),
+                    NewStateJson = JsonSerializer.Serialize(newState),
                     ReviewedAtUtc = now,
-                    NetworkZone = network.Zone.ToString(),
-                    ClientIp = network.ResolvedClientIp?.ToString(),
-                    RequestId = _currentUser.RequestId
-                },
-                Reason: $"درخواست: {correction.Reason} | نظر مدیر: {comment}",
-                IsSecurityEvent: true,
-                StatusCode: 200);
+                    NetworkZone = network.Zone,
+                    ResolvedClientIp = network.ResolvedClientIp?.ToString(),
+                    RequestId = _currentUser.RequestId,
+                    CreatedAtUtc = now
+                };
 
-            return Result.Success(MapCorrectionDto(correction));
-        }, ct);
+                _db.AttendanceReviews.Add(review);
+                await _db.SaveChangesAsync(innerCt);
+
+                auditToWrite = new AuditEntryInput(
+                    ActionType: request.Approve ? "ATTENDANCE_CORRECTION_APPROVED" : "ATTENDANCE_CORRECTION_REJECTED",
+                    EntityName: nameof(AttendanceRecord),
+                    RecordId: record.Id.ToString(),
+                    OldValues: previousState,
+                    NewValues: new
+                    {
+                        record.Id,
+                        CorrectionRequestId = correction.Id,
+                        ReviewId = review.Id,
+                        EmployeeId = correction.EmployeeId,
+                        correction.Employee.PersonnelCode,
+                        newState.AttendanceDateIran,
+                        newState.CheckInUtc,
+                        newState.CheckOutUtc,
+                        newState.Status,
+                        CorrectionStatus = correction.Status.ToString(),
+                        ReviewedByManagerUserId = _currentUser.UserId.Value,
+                        ReviewedByManagerUsername = _currentUser.Username,
+                        ReviewedAtUtc = now,
+                        NetworkZone = network.Zone.ToString(),
+                        ClientIp = network.ResolvedClientIp?.ToString(),
+                        RequestId = _currentUser.RequestId
+                    },
+                    Reason: $"درخواست: {correction.Reason} | نظر مدیر: {comment}",
+                    IsSecurityEvent: true,
+                    StatusCode: 200);
+
+                return Result.Success(MapCorrectionDto(correction));
+            }, ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Result.Failure<AttendanceCorrectionRequestDto>(
+                new Error("attendance.correction_already_decided", "این درخواست اصلاح هم‌زمان توسط مدیر دیگری بررسی یا تغییر داده شده است.", ErrorType.Conflict));
+        }
+        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
+        {
+            return Result.Failure<AttendanceCorrectionRequestDto>(
+                new Error("attendance.concurrency_conflict", "بررسی درخواست اصلاح به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً بررسی کنید.", ErrorType.Conflict));
+        }
 
         if (txResult.IsSuccess && auditToWrite is not null)
         {
@@ -1222,113 +1406,160 @@ public sealed class AttendanceService
         var comment = request.Comment.Trim();
         AuditEntryInput? auditToWrite = null;
 
-        var txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
+        Result<Guid> txResult;
+        try
         {
-            var record = await _db.AttendanceRecords
-                .Include(r => r.Employee)
-                .FirstOrDefaultAsync(r => r.Id == recordId, innerCt);
-
-            if (record is null)
+            txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                return Result.Failure<Guid>(
-                    new Error("attendance.not_found", "رکورد حضور و غیاب یافت نشد.", ErrorType.NotFound));
-            }
+                auditToWrite = null;
 
-            if (record.Status != AttendanceRecordStatus.Incomplete && !record.IsIncompleteFlagged)
-            {
-                return Result.Failure<Guid>(
-                    new Error("attendance.not_incomplete", "این رکورد در وضعیت تردد ناقص قرار ندارد.", ErrorType.Conflict));
-            }
+                var employeeId = await _db.AttendanceRecords
+                    .AsNoTracking()
+                    .Where(r => r.Id == recordId)
+                    .Select(r => (Guid?)r.EmployeeId)
+                    .FirstOrDefaultAsync(innerCt);
 
-            var now = _clock.UtcNow;
-            var previousState = new
-            {
-                record.CheckInUtc,
-                record.CheckOutUtc,
-                Status = record.Status.ToString(),
-                record.IsIncompleteFlagged
-            };
-
-            if (request.ResolvedCheckOutUtc.HasValue)
-            {
-                var resolvedOut = request.ResolvedCheckOutUtc.Value.ToUniversalTime();
-                if (record.CheckInUtc.HasValue && resolvedOut <= record.CheckInUtc.Value)
+                if (!employeeId.HasValue)
                 {
                     return Result.Failure<Guid>(
-                        new Error("attendance.invalid_time_range", "زمان خروج تعیین‌شده توسط مدیر باید بعد از زمان ورود باشد.", ErrorType.Validation));
+                        new Error("attendance.not_found", "رکورد حضور و غیاب یافت نشد.", ErrorType.NotFound));
                 }
 
-                record.CheckOutUtc = resolvedOut;
-                record.Status = AttendanceRecordStatus.Corrected;
-                record.IsIncompleteFlagged = false;
-            }
-            else
-            {
-                // Manager reviewed and confirmed the record remains without checkout (documented, never auto-completed or deleted).
-                record.Status = AttendanceRecordStatus.Incomplete;
-                record.IsIncompleteFlagged = true;
-            }
+                await _db.AcquireEmployeeAttendanceLockAsync(employeeId.Value, innerCt);
 
-            record.ApprovedByManagerUserId = _currentUser.UserId!.Value;
-            record.ManagerDecisionAtUtc = now;
-            record.ManagerDecisionNotes = comment;
-            record.UpdatedAtUtc = now;
+                var record = await _db.AttendanceRecords
+                    .Include(r => r.Employee)
+                    .FirstOrDefaultAsync(r => r.Id == recordId, innerCt);
 
-            var newState = new
-            {
-                record.CheckInUtc,
-                record.CheckOutUtc,
-                Status = record.Status.ToString(),
-                record.IsIncompleteFlagged
-            };
-
-            var review = new AttendanceReview
-            {
-                AttendanceRecordId = record.Id,
-                ReviewType = AttendanceReviewType.IncompleteRecordResolution,
-                Decision = AttendanceReviewDecision.Resolved,
-                ReviewerUserId = _currentUser.UserId.Value,
-                ReviewerUsername = _currentUser.Username ?? "general_manager",
-                ReviewerRoleSnapshot = string.Join(",", _currentUser.Roles),
-                Notes = comment,
-                PreviousStateJson = JsonSerializer.Serialize(previousState),
-                NewStateJson = JsonSerializer.Serialize(newState),
-                ReviewedAtUtc = now,
-                NetworkZone = network.Zone,
-                ResolvedClientIp = network.ResolvedClientIp?.ToString(),
-                RequestId = _currentUser.RequestId,
-                CreatedAtUtc = now
-            };
-
-            _db.AttendanceReviews.Add(review);
-            await _db.SaveChangesAsync(innerCt);
-
-            auditToWrite = new AuditEntryInput(
-                ActionType: "ATTENDANCE_INCOMPLETE_RESOLVED",
-                EntityName: nameof(AttendanceRecord),
-                RecordId: record.Id.ToString(),
-                OldValues: previousState,
-                NewValues: new
+                if (record is null)
                 {
-                    record.Id,
-                    ReviewId = review.Id,
-                    EmployeeId = record.EmployeeId,
-                    record.Employee.PersonnelCode,
-                    newState.CheckInUtc,
-                    newState.CheckOutUtc,
-                    newState.Status,
-                    newState.IsIncompleteFlagged,
-                    ReviewedByManagerUserId = _currentUser.UserId.Value,
-                    ReviewedByManagerUsername = _currentUser.Username,
-                    ReviewedAtUtc = now,
-                    RequestId = _currentUser.RequestId
-                },
-                Reason: comment,
-                IsSecurityEvent: true,
-                StatusCode: 200);
+                    return Result.Failure<Guid>(
+                        new Error("attendance.not_found", "رکورد حضور و غیاب یافت نشد.", ErrorType.NotFound));
+                }
 
-            return Result.Success(record.Id);
-        }, ct);
+                var alreadyResolved = await _db.AttendanceReviews.AnyAsync(
+                    rv => rv.AttendanceRecordId == record.Id &&
+                          rv.ReviewType == AttendanceReviewType.IncompleteRecordResolution,
+                    innerCt);
+
+                if (alreadyResolved)
+                {
+                    return Result.Failure<Guid>(
+                        new Error("attendance.incomplete_already_resolved", "این تردد ناقص قبلاً توسط مدیر کل بررسی و تعیین تکلیف شده است.", ErrorType.Conflict));
+                }
+
+                var now = _clock.UtcNow;
+                var todayIran = IranTimeZoneHelper.GetIranDate(now);
+                var isOverdueOpen =
+                    record.Status == AttendanceRecordStatus.Open &&
+                    record.CheckOutUtc == null &&
+                    IsRecordOverdueForIncomplete(record, now, todayIran);
+
+                if (record.Status != AttendanceRecordStatus.Incomplete && !record.IsIncompleteFlagged && !isOverdueOpen)
+                {
+                    return Result.Failure<Guid>(
+                        new Error("attendance.not_incomplete", "این رکورد در وضعیت تردد ناقص قرار ندارد.", ErrorType.Conflict));
+                }
+
+                var previousState = new
+                {
+                    record.CheckInUtc,
+                    record.CheckOutUtc,
+                    Status = record.Status.ToString(),
+                    record.IsIncompleteFlagged
+                };
+
+                if (request.ResolvedCheckOutUtc.HasValue)
+                {
+                    var resolvedOut = request.ResolvedCheckOutUtc.Value.ToUniversalTime();
+                    if (record.CheckInUtc.HasValue && resolvedOut <= record.CheckInUtc.Value)
+                    {
+                        return Result.Failure<Guid>(
+                            new Error("attendance.invalid_time_range", "زمان خروج تعیین‌شده توسط مدیر باید بعد از زمان ورود باشد.", ErrorType.Validation));
+                    }
+
+                    record.CheckOutUtc = resolvedOut;
+                    record.Status = AttendanceRecordStatus.Corrected;
+                    record.IsIncompleteFlagged = false;
+                }
+                else
+                {
+                    // Manager reviewed and confirmed the record remains without checkout (documented, never auto-completed or deleted).
+                    record.Status = AttendanceRecordStatus.Incomplete;
+                    record.IsIncompleteFlagged = true;
+                }
+
+                record.ApprovedByManagerUserId = _currentUser.UserId!.Value;
+                record.ManagerDecisionAtUtc = now;
+                record.ManagerDecisionNotes = comment;
+                record.UpdatedAtUtc = now;
+
+                var newState = new
+                {
+                    record.CheckInUtc,
+                    record.CheckOutUtc,
+                    Status = record.Status.ToString(),
+                    record.IsIncompleteFlagged
+                };
+
+                var review = new AttendanceReview
+                {
+                    AttendanceRecordId = record.Id,
+                    ReviewType = AttendanceReviewType.IncompleteRecordResolution,
+                    Decision = AttendanceReviewDecision.Resolved,
+                    ReviewerUserId = _currentUser.UserId.Value,
+                    ReviewerUsername = _currentUser.Username ?? "general_manager",
+                    ReviewerRoleSnapshot = string.Join(",", _currentUser.Roles),
+                    Notes = comment,
+                    PreviousStateJson = JsonSerializer.Serialize(previousState),
+                    NewStateJson = JsonSerializer.Serialize(newState),
+                    ReviewedAtUtc = now,
+                    NetworkZone = network.Zone,
+                    ResolvedClientIp = network.ResolvedClientIp?.ToString(),
+                    RequestId = _currentUser.RequestId,
+                    CreatedAtUtc = now
+                };
+
+                _db.AttendanceReviews.Add(review);
+                await _db.SaveChangesAsync(innerCt);
+
+                auditToWrite = new AuditEntryInput(
+                    ActionType: "ATTENDANCE_INCOMPLETE_RESOLVED",
+                    EntityName: nameof(AttendanceRecord),
+                    RecordId: record.Id.ToString(),
+                    OldValues: previousState,
+                    NewValues: new
+                    {
+                        record.Id,
+                        ReviewId = review.Id,
+                        EmployeeId = record.EmployeeId,
+                        record.Employee.PersonnelCode,
+                        newState.CheckInUtc,
+                        newState.CheckOutUtc,
+                        newState.Status,
+                        newState.IsIncompleteFlagged,
+                        ReviewedByManagerUserId = _currentUser.UserId.Value,
+                        ReviewedByManagerUsername = _currentUser.Username,
+                        ReviewedAtUtc = now,
+                        RequestId = _currentUser.RequestId
+                    },
+                    Reason: comment,
+                    IsSecurityEvent: true,
+                    StatusCode: 200);
+
+                return Result.Success(record.Id);
+            }, ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Result.Failure<AttendanceRecordDetailDto>(
+                new Error("attendance.incomplete_already_resolved", "تعیین تکلیف این تردد ناقص به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً بررسی کنید.", ErrorType.Conflict));
+        }
+        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
+        {
+            return Result.Failure<AttendanceRecordDetailDto>(
+                new Error("attendance.concurrency_conflict", "تعیین تکلیف تردد ناقص به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً بررسی کنید.", ErrorType.Conflict));
+        }
 
         if (txResult.IsFailure)
         {
@@ -1360,6 +1591,46 @@ public sealed class AttendanceService
                 new Error("attendance.forbidden", "مجوز ثبت تردد موقت اضطراری را ندارید.", ErrorType.Forbidden));
         }
 
+        var isGeneralManager = _currentUser.HasRole(SystemRoles.GeneralManager);
+        var network = _currentUser.NetworkEvaluation;
+        var networkAllowed = isGeneralManager
+            ? network.IsAllowedForManagerRemoteAccess
+            : network.IsAllowedForStandardAttendance;
+
+        if (!networkAllowed)
+        {
+            await _audit.WriteAsync(new AuditEntryInput(
+                ActionType: "ATTENDANCE_TEMPORARY_NETWORK_DENIED",
+                EntityName: nameof(AttendanceRecord),
+                RecordId: request.EmployeeId.ToString(),
+                NewValues: new
+                {
+                    ActorUserId = _currentUser.UserId.Value,
+                    IsGeneralManager = isGeneralManager,
+                    TargetEmployeeId = request.EmployeeId,
+                    NetworkZone = network.Zone.ToString(),
+                    ClientIp = network.ResolvedClientIp?.ToString(),
+                    network.ReasonCode,
+                    RequestId = _currentUser.RequestId
+                },
+                Reason: isGeneralManager
+                    ? "ثبت تردد موقت توسط مدیر کل از خارج از شبکه کارخانه یا VPN مجاز مدیران مسدود شد."
+                    : "ثبت تردد موقت توسط سرپرست از خارج از شبکه داخلی مجاز کارخانه مسدود شد.",
+                IsSecurityEvent: true,
+                StatusCode: 403), ct);
+
+            return Result.Failure<AttendanceRecordDetailDto>(
+                isGeneralManager
+                    ? new Error(
+                        "attendance.manager_network_forbidden",
+                        "دسترسی مدیریتی از راه دور فقط از طریق شبکه کارخانه یا VPN مجاز مدیران امکان‌پذیر است.",
+                        ErrorType.Forbidden)
+                    : new Error(
+                        "attendance.network_forbidden",
+                        "ثبت تردد موقت توسط سرپرست فقط از طریق شبکه داخلی مجاز کارخانه امکان‌پذیر است.",
+                        ErrorType.Forbidden));
+        }
+
         var targetEmployee = await _db.Employees
             .FirstOrDefaultAsync(e => e.Id == request.EmployeeId, ct);
 
@@ -1376,7 +1647,6 @@ public sealed class AttendanceService
         }
 
         // Supervisors can ONLY register temporary attendance for employees in their authorized unit/workgroup.
-        var isGeneralManager = _currentUser.HasRole(SystemRoles.GeneralManager);
         if (!isGeneralManager)
         {
             var scope = await ResolveSupervisorScopeAsync(_currentUser.UserId.Value, ct);
@@ -1409,7 +1679,6 @@ public sealed class AttendanceService
             }
         }
 
-        var network = _currentUser.NetworkEvaluation;
         var proposedCheckInUtc = request.ProposedCheckInUtc.ToUniversalTime();
         var proposedCheckOutUtc = request.ProposedCheckOutUtc?.ToUniversalTime();
         var reason = request.Reason.Trim();
@@ -1419,111 +1688,141 @@ public sealed class AttendanceService
 
         AuditEntryInput? auditToWrite = null;
 
-        var txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
+        Result<Guid> txResult;
+        try
         {
-            var now = _clock.UtcNow;
-
-            var existingEvent = await _db.AttendanceEvents
-                .FirstOrDefaultAsync(e =>
-                    e.EmployeeId == targetEmployee.Id &&
-                    e.IdempotencyKey == baseIdempotency,
-                    innerCt);
-
-            if (existingEvent is not null)
+            txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                return Result.Success(existingEvent.AttendanceRecordId);
-            }
+                auditToWrite = null;
+                await _db.AcquireEmployeeAttendanceLockAsync(targetEmployee.Id, innerCt);
 
-            var record = new AttendanceRecord
-            {
-                EmployeeId = targetEmployee.Id,
-                AttendanceDateIran = IranTimeZoneHelper.GetIranDate(proposedCheckInUtc),
-                CheckInUtc = proposedCheckInUtc,
-                CheckOutUtc = proposedCheckOutUtc,
-                Status = AttendanceRecordStatus.PendingManagerApproval,
-                SourceType = AttendanceSourceType.SupervisorTemporary,
-                SyncStatus = AttendanceSyncStatus.SyncedRealtime,
-                IsTemporary = true,
-                RegisteredBySupervisorUserId = _currentUser.UserId.Value,
-                TemporaryRegistrationReason = reason,
-                TemporaryRegisteredAtUtc = now,
-                RequiresManagerApproval = true,
-                ShiftLinkStatus = ShiftLinkStatus.Unassigned,
-                ShiftEvaluationNote = DefaultUnassignedShiftNote,
-                CreatedAtUtc = now
-            };
+                var now = _clock.UtcNow;
 
-            _db.AttendanceRecords.Add(record);
+                var existingEvent = await _db.AttendanceEvents
+                    .FirstOrDefaultAsync(e =>
+                        e.EmployeeId == targetEmployee.Id &&
+                        e.IdempotencyKey == baseIdempotency,
+                        innerCt);
 
-            var checkInEvent = CreateAttendanceEvent(
-                record,
-                targetEmployee.Id,
-                device: null,
-                AttendanceEventType.CheckIn,
-                AttendanceSourceType.SupervisorTemporary,
-                clientEventId: $"{baseIdempotency}-in",
-                idempotencyKey: baseIdempotency,
-                serverRecordedAtUtc: now,
-                deviceClaimedAtUtc: proposedCheckInUtc,
-                network,
-                AttendanceVerificationMethod.AppSessionOnly,
-                AttendanceVerificationOutcome.BypassedBySupervisor,
-                AttendanceSyncStatus.SyncedRealtime,
-                notes: $"ثبت موقت توسط سرپرست ({_currentUser.Username}): {reason}");
+                if (existingEvent is not null)
+                {
+                    return Result.Success(existingEvent.AttendanceRecordId);
+                }
 
-            _db.AttendanceEvents.Add(checkInEvent);
+                var record = new AttendanceRecord
+                {
+                    EmployeeId = targetEmployee.Id,
+                    AttendanceDateIran = IranTimeZoneHelper.GetIranDate(proposedCheckInUtc),
+                    CheckInUtc = proposedCheckInUtc,
+                    CheckOutUtc = proposedCheckOutUtc,
+                    Status = AttendanceRecordStatus.PendingManagerApproval,
+                    SourceType = AttendanceSourceType.SupervisorTemporary,
+                    SyncStatus = AttendanceSyncStatus.SyncedRealtime,
+                    IsTemporary = true,
+                    RegisteredBySupervisorUserId = _currentUser.UserId.Value,
+                    TemporaryRegistrationReason = reason,
+                    TemporaryRegisteredAtUtc = now,
+                    RequiresManagerApproval = true,
+                    ShiftLinkStatus = ShiftLinkStatus.Unassigned,
+                    ShiftEvaluationNote = DefaultUnassignedShiftNote,
+                    CreatedAtUtc = now
+                };
 
-            if (proposedCheckOutUtc.HasValue)
-            {
-                var checkOutEvent = CreateAttendanceEvent(
+                _db.AttendanceRecords.Add(record);
+
+                var checkInEvent = CreateAttendanceEvent(
                     record,
                     targetEmployee.Id,
                     device: null,
-                    AttendanceEventType.CheckOut,
+                    AttendanceEventType.CheckIn,
                     AttendanceSourceType.SupervisorTemporary,
-                    clientEventId: $"{baseIdempotency}-out",
-                    idempotencyKey: $"{baseIdempotency}-out",
+                    clientEventId: $"{baseIdempotency}-in",
+                    idempotencyKey: baseIdempotency,
                     serverRecordedAtUtc: now,
-                    deviceClaimedAtUtc: proposedCheckOutUtc.Value,
+                    deviceClaimedAtUtc: proposedCheckInUtc,
                     network,
                     AttendanceVerificationMethod.AppSessionOnly,
                     AttendanceVerificationOutcome.BypassedBySupervisor,
                     AttendanceSyncStatus.SyncedRealtime,
-                    notes: $"ثبت موقت خروج توسط سرپرست ({_currentUser.Username}): {reason}");
+                    notes: $"ثبت موقت توسط سرپرست ({_currentUser.Username}): {reason}");
 
-                _db.AttendanceEvents.Add(checkOutEvent);
+                _db.AttendanceEvents.Add(checkInEvent);
+
+                if (proposedCheckOutUtc.HasValue)
+                {
+                    var checkOutEvent = CreateAttendanceEvent(
+                        record,
+                        targetEmployee.Id,
+                        device: null,
+                        AttendanceEventType.CheckOut,
+                        AttendanceSourceType.SupervisorTemporary,
+                        clientEventId: $"{baseIdempotency}-out",
+                        idempotencyKey: $"{baseIdempotency}-out",
+                        serverRecordedAtUtc: now,
+                        deviceClaimedAtUtc: proposedCheckOutUtc.Value,
+                        network,
+                        AttendanceVerificationMethod.AppSessionOnly,
+                        AttendanceVerificationOutcome.BypassedBySupervisor,
+                        AttendanceSyncStatus.SyncedRealtime,
+                        notes: $"ثبت موقت خروج توسط سرپرست ({_currentUser.Username}): {reason}");
+
+                    _db.AttendanceEvents.Add(checkOutEvent);
+                }
+
+                await _db.SaveChangesAsync(innerCt);
+
+                auditToWrite = new AuditEntryInput(
+                    ActionType: "ATTENDANCE_TEMPORARY_REGISTERED",
+                    EntityName: nameof(AttendanceRecord),
+                    RecordId: record.Id.ToString(),
+                    NewValues: new
+                    {
+                        record.Id,
+                        EmployeeId = targetEmployee.Id,
+                        targetEmployee.PersonnelCode,
+                        record.AttendanceDateIran,
+                        record.CheckInUtc,
+                        record.CheckOutUtc,
+                        Status = record.Status.ToString(),
+                        record.IsTemporary,
+                        record.RequiresManagerApproval,
+                        RegisteredBySupervisorUserId = _currentUser.UserId.Value,
+                        RegisteredBySupervisorUsername = _currentUser.Username,
+                        TemporaryRegisteredAtUtc = now,
+                        NetworkZone = network.Zone.ToString(),
+                        ClientIp = network.ResolvedClientIp?.ToString(),
+                        RequestId = _currentUser.RequestId
+                    },
+                    Reason: reason,
+                    IsSecurityEvent: true,
+                    StatusCode: 201);
+
+                return Result.Success(record.Id);
+            }, ct);
+        }
+        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
+        {
+            var existingEvent = await _db.AttendanceEvents
+                .AsNoTracking()
+                .FirstOrDefaultAsync(e =>
+                    e.EmployeeId == targetEmployee.Id &&
+                    e.IdempotencyKey == baseIdempotency,
+                    ct);
+
+            if (existingEvent is not null)
+            {
+                var existingRecord = await QueryRecordDetails().FirstAsync(r => r.Id == existingEvent.AttendanceRecordId, ct);
+                return Result.Success(MapDetail(existingRecord));
             }
 
-            await _db.SaveChangesAsync(innerCt);
-
-            auditToWrite = new AuditEntryInput(
-                ActionType: "ATTENDANCE_TEMPORARY_REGISTERED",
-                EntityName: nameof(AttendanceRecord),
-                RecordId: record.Id.ToString(),
-                NewValues: new
-                {
-                    record.Id,
-                    EmployeeId = targetEmployee.Id,
-                    targetEmployee.PersonnelCode,
-                    record.AttendanceDateIran,
-                    record.CheckInUtc,
-                    record.CheckOutUtc,
-                    Status = record.Status.ToString(),
-                    record.IsTemporary,
-                    record.RequiresManagerApproval,
-                    RegisteredBySupervisorUserId = _currentUser.UserId.Value,
-                    RegisteredBySupervisorUsername = _currentUser.Username,
-                    TemporaryRegisteredAtUtc = now,
-                    NetworkZone = network.Zone.ToString(),
-                    ClientIp = network.ResolvedClientIp?.ToString(),
-                    RequestId = _currentUser.RequestId
-                },
-                Reason: reason,
-                IsSecurityEvent: true,
-                StatusCode: 201);
-
-            return Result.Success(record.Id);
-        }, ct);
+            return Result.Failure<AttendanceRecordDetailDto>(
+                new Error("attendance.concurrency_conflict", "ثبت تردد موقت به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً تلاش کنید.", ErrorType.Conflict));
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Result.Failure<AttendanceRecordDetailDto>(
+                new Error("attendance.concurrency_conflict", "ثبت تردد موقت به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً تلاش کنید.", ErrorType.Conflict));
+        }
 
         if (txResult.IsFailure)
         {
@@ -1554,96 +1853,147 @@ public sealed class AttendanceService
         var comment = request.Comment.Trim();
         AuditEntryInput? auditToWrite = null;
 
-        var txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
+        Result<Guid> txResult;
+        try
         {
-            var record = await _db.AttendanceRecords
-                .Include(r => r.Employee)
-                .FirstOrDefaultAsync(r => r.Id == recordId, innerCt);
-
-            if (record is null)
+            txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                return Result.Failure<Guid>(
-                    new Error("attendance.not_found", "رکورد حضور و غیاب یافت نشد.", ErrorType.NotFound));
-            }
+                auditToWrite = null;
 
-            if (!record.IsTemporary || record.Status != AttendanceRecordStatus.PendingManagerApproval)
-            {
-                return Result.Failure<Guid>(
-                    new Error("attendance.temporary_not_pending", "این رکورد در وضعیت تردد موقت منتظر تأیید مدیر کل قرار ندارد.", ErrorType.Conflict));
-            }
+                var employeeId = await _db.AttendanceRecords
+                    .AsNoTracking()
+                    .Where(r => r.Id == recordId)
+                    .Select(r => (Guid?)r.EmployeeId)
+                    .FirstOrDefaultAsync(innerCt);
 
-            var now = _clock.UtcNow;
-            var previousState = new
-            {
-                record.CheckInUtc,
-                record.CheckOutUtc,
-                Status = record.Status.ToString(),
-                record.RequiresManagerApproval
-            };
-
-            record.RequiresManagerApproval = false;
-            record.ApprovedByManagerUserId = _currentUser.UserId!.Value;
-            record.ManagerDecisionAtUtc = now;
-            record.ManagerDecisionNotes = comment;
-            record.Status = request.Approve
-                ? (record.CheckOutUtc.HasValue ? AttendanceRecordStatus.Completed : AttendanceRecordStatus.Open)
-                : AttendanceRecordStatus.Rejected;
-            record.UpdatedAtUtc = now;
-
-            var newState = new
-            {
-                record.CheckInUtc,
-                record.CheckOutUtc,
-                Status = record.Status.ToString(),
-                record.RequiresManagerApproval
-            };
-
-            var review = new AttendanceReview
-            {
-                AttendanceRecordId = record.Id,
-                ReviewType = AttendanceReviewType.TemporaryEntryApproval,
-                Decision = request.Approve ? AttendanceReviewDecision.Approved : AttendanceReviewDecision.Rejected,
-                ReviewerUserId = _currentUser.UserId.Value,
-                ReviewerUsername = _currentUser.Username ?? "general_manager",
-                ReviewerRoleSnapshot = string.Join(",", _currentUser.Roles),
-                Notes = comment,
-                PreviousStateJson = JsonSerializer.Serialize(previousState),
-                NewStateJson = JsonSerializer.Serialize(newState),
-                ReviewedAtUtc = now,
-                NetworkZone = network.Zone,
-                ResolvedClientIp = network.ResolvedClientIp?.ToString(),
-                RequestId = _currentUser.RequestId,
-                CreatedAtUtc = now
-            };
-
-            _db.AttendanceReviews.Add(review);
-            await _db.SaveChangesAsync(innerCt);
-
-            auditToWrite = new AuditEntryInput(
-                ActionType: request.Approve ? "ATTENDANCE_TEMPORARY_APPROVED" : "ATTENDANCE_TEMPORARY_REJECTED",
-                EntityName: nameof(AttendanceRecord),
-                RecordId: record.Id.ToString(),
-                OldValues: previousState,
-                NewValues: new
+                if (!employeeId.HasValue)
                 {
-                    record.Id,
-                    ReviewId = review.Id,
-                    EmployeeId = record.EmployeeId,
-                    record.Employee.PersonnelCode,
-                    newState.Status,
-                    ReviewedByManagerUserId = _currentUser.UserId.Value,
-                    ReviewedByManagerUsername = _currentUser.Username,
-                    ReviewedAtUtc = now,
-                    NetworkZone = network.Zone.ToString(),
-                    ClientIp = network.ResolvedClientIp?.ToString(),
-                    RequestId = _currentUser.RequestId
-                },
-                Reason: comment,
-                IsSecurityEvent: true,
-                StatusCode: 200);
+                    return Result.Failure<Guid>(
+                        new Error("attendance.not_found", "رکورد حضور و غیاب یافت نشد.", ErrorType.NotFound));
+                }
 
-            return Result.Success(record.Id);
-        }, ct);
+                await _db.AcquireEmployeeAttendanceLockAsync(employeeId.Value, innerCt);
+
+                var record = await _db.AttendanceRecords
+                    .Include(r => r.Employee)
+                    .FirstOrDefaultAsync(r => r.Id == recordId, innerCt);
+
+                if (record is null)
+                {
+                    return Result.Failure<Guid>(
+                        new Error("attendance.not_found", "رکورد حضور و غیاب یافت نشد.", ErrorType.NotFound));
+                }
+
+                if (!record.IsTemporary || record.Status != AttendanceRecordStatus.PendingManagerApproval)
+                {
+                    return Result.Failure<Guid>(
+                        new Error("attendance.temporary_not_pending", "این رکورد در وضعیت تردد موقت منتظر تأیید مدیر کل قرار ندارد.", ErrorType.Conflict));
+                }
+
+                if (request.Approve && !record.CheckOutUtc.HasValue)
+                {
+                    var hasExistingOpen = await _db.AttendanceRecords.AnyAsync(
+                        r => r.EmployeeId == record.EmployeeId &&
+                             r.Id != record.Id &&
+                             r.Status == AttendanceRecordStatus.Open,
+                        innerCt);
+
+                    if (hasExistingOpen)
+                    {
+                        return Result.Failure<Guid>(
+                            new Error(
+                                "attendance.temporary_open_conflict",
+                                "کارمند در حال حاضر یک تردد باز فعال دارد؛ تأیید تردد موقت بدون ساعت خروج امکان‌پذیر نیست.",
+                                ErrorType.Conflict));
+                    }
+                }
+
+                var now = _clock.UtcNow;
+                var previousState = new
+                {
+                    record.CheckInUtc,
+                    record.CheckOutUtc,
+                    Status = record.Status.ToString(),
+                    record.RequiresManagerApproval
+                };
+
+                record.RequiresManagerApproval = false;
+                record.ApprovedByManagerUserId = _currentUser.UserId!.Value;
+                record.ManagerDecisionAtUtc = now;
+                record.ManagerDecisionNotes = comment;
+                record.Status = request.Approve
+                    ? (record.CheckOutUtc.HasValue ? AttendanceRecordStatus.Completed : AttendanceRecordStatus.Open)
+                    : AttendanceRecordStatus.Rejected;
+                record.UpdatedAtUtc = now;
+
+                var newState = new
+                {
+                    record.CheckInUtc,
+                    record.CheckOutUtc,
+                    Status = record.Status.ToString(),
+                    record.RequiresManagerApproval
+                };
+
+                var review = new AttendanceReview
+                {
+                    AttendanceRecordId = record.Id,
+                    ReviewType = AttendanceReviewType.TemporaryEntryApproval,
+                    Decision = request.Approve ? AttendanceReviewDecision.Approved : AttendanceReviewDecision.Rejected,
+                    ReviewerUserId = _currentUser.UserId.Value,
+                    ReviewerUsername = _currentUser.Username ?? "general_manager",
+                    ReviewerRoleSnapshot = string.Join(",", _currentUser.Roles),
+                    Notes = comment,
+                    PreviousStateJson = JsonSerializer.Serialize(previousState),
+                    NewStateJson = JsonSerializer.Serialize(newState),
+                    ReviewedAtUtc = now,
+                    NetworkZone = network.Zone,
+                    ResolvedClientIp = network.ResolvedClientIp?.ToString(),
+                    RequestId = _currentUser.RequestId,
+                    CreatedAtUtc = now
+                };
+
+                _db.AttendanceReviews.Add(review);
+                await _db.SaveChangesAsync(innerCt);
+
+                auditToWrite = new AuditEntryInput(
+                    ActionType: request.Approve ? "ATTENDANCE_TEMPORARY_APPROVED" : "ATTENDANCE_TEMPORARY_REJECTED",
+                    EntityName: nameof(AttendanceRecord),
+                    RecordId: record.Id.ToString(),
+                    OldValues: previousState,
+                    NewValues: new
+                    {
+                        record.Id,
+                        ReviewId = review.Id,
+                        EmployeeId = record.EmployeeId,
+                        record.Employee.PersonnelCode,
+                        newState.Status,
+                        ReviewedByManagerUserId = _currentUser.UserId.Value,
+                        ReviewedByManagerUsername = _currentUser.Username,
+                        ReviewedAtUtc = now,
+                        NetworkZone = network.Zone.ToString(),
+                        ClientIp = network.ResolvedClientIp?.ToString(),
+                        RequestId = _currentUser.RequestId
+                    },
+                    Reason: comment,
+                    IsSecurityEvent: true,
+                    StatusCode: 200);
+
+                return Result.Success(record.Id);
+            }, ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Result.Failure<AttendanceRecordDetailDto>(
+                new Error("attendance.temporary_not_pending", "بررسی این تردد موقت به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً بررسی کنید.", ErrorType.Conflict));
+        }
+        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
+        {
+            return Result.Failure<AttendanceRecordDetailDto>(
+                new Error(
+                    "attendance.temporary_open_conflict",
+                    "کارمند در حال حاضر یک تردد باز فعال دارد؛ تأیید تردد موقت بدون ساعت خروج امکان‌پذیر نیست.",
+                    ErrorType.Conflict));
+        }
 
         if (txResult.IsFailure)
         {
@@ -1769,39 +2119,6 @@ public sealed class AttendanceService
         return Result.Success(MapDeviceDto(device));
     }
 
-    private async Task DetectAndFlagOverdueOpenRecordsAsync(CancellationToken ct)
-    {
-        var now = _clock.UtcNow;
-        var todayIran = IranTimeZoneHelper.GetIranDate(now);
-        var thresholdCutoff = now.AddHours(-_options.IncompleteThresholdHours);
-
-        var overdueRecords = await _db.AttendanceRecords
-            .Include(r => r.Employee)
-            .Where(r =>
-                r.Status == AttendanceRecordStatus.Open &&
-                r.CheckOutUtc == null &&
-                ((r.CheckInUtc.HasValue && r.CheckInUtc.Value <= thresholdCutoff) ||
-                 (!r.CheckInUtc.HasValue && r.AttendanceDateIran < todayIran)))
-            .ToListAsync(ct);
-
-        if (overdueRecords.Count == 0)
-        {
-            return;
-        }
-
-        foreach (var record in overdueRecords)
-        {
-            FlagRecordAsIncomplete(record, now);
-        }
-
-        await _db.SaveChangesAsync(ct);
-
-        foreach (var record in overdueRecords)
-        {
-            await _audit.WriteAsync(BuildIncompleteFlagAudit(record.Employee, record, now), ct);
-        }
-    }
-
     private async Task<Result<PagedResult<AttendanceRecordSummaryDto>>> QueryRecordsInternalAsync(
         PaginationQuery pagination,
         Guid? forcedEmployeeId,
@@ -1910,9 +2227,19 @@ public sealed class AttendanceService
             query = query.Where(r => r.AttendanceDateIran <= toDate.Value);
         }
 
+        var now = _clock.UtcNow;
+        var todayIran = IranTimeZoneHelper.GetIranDate(now);
+        var thresholdCutoff = now.AddHours(-_options.IncompleteThresholdHours);
+
         if (onlyIncomplete)
         {
-            query = query.Where(r => r.Status == AttendanceRecordStatus.Incomplete || r.IsIncompleteFlagged);
+            query = query.Where(r =>
+                r.Status == AttendanceRecordStatus.Incomplete ||
+                r.IsIncompleteFlagged ||
+                (r.Status == AttendanceRecordStatus.Open &&
+                 r.CheckOutUtc == null &&
+                 ((r.CheckInUtc.HasValue && r.CheckInUtc.Value <= thresholdCutoff) ||
+                  (!r.CheckInUtc.HasValue && r.AttendanceDateIran < todayIran))));
         }
         else if (status.HasValue)
         {
@@ -1930,7 +2257,14 @@ public sealed class AttendanceService
             .Take(pagination.NormalizedPageSize)
             .ToListAsync(ct);
 
-        var items = rows.Select(MapSummary).ToList();
+        var items = rows
+            .Select(r => MapSummary(
+                r,
+                projectOverdueAsIncomplete: onlyIncomplete &&
+                    r.Status == AttendanceRecordStatus.Open &&
+                    r.CheckOutUtc == null &&
+                    IsRecordOverdueForIncomplete(r, now, todayIran)))
+            .ToList();
         return Result.Success(new PagedResult<AttendanceRecordSummaryDto>(
             items,
             pagination.NormalizedPage,
@@ -2096,16 +2430,6 @@ public sealed class AttendanceService
             return (departmentIds, workGroupIds);
         }
 
-        if (supervisorEmployee.DepartmentId.HasValue)
-        {
-            departmentIds.Add(supervisorEmployee.DepartmentId.Value);
-        }
-
-        if (supervisorEmployee.WorkGroupId.HasValue)
-        {
-            workGroupIds.Add(supervisorEmployee.WorkGroupId.Value);
-        }
-
         var supervisedDepts = await _db.Departments
             .AsNoTracking()
             .Where(d => d.SupervisorEmployeeId == supervisorEmployee.Id)
@@ -2126,6 +2450,22 @@ public sealed class AttendanceService
         foreach (var id in supervisedGroups)
         {
             workGroupIds.Add(id);
+        }
+
+        // If explicit supervision assignments exist, strictly confine access to those assignments ONLY.
+        if (departmentIds.Count > 0 || workGroupIds.Count > 0)
+        {
+            return (departmentIds, workGroupIds);
+        }
+
+        // Fallback when no explicit SupervisorEmployeeId assignment exists: prefer narrower WorkGroupId before DepartmentId.
+        if (supervisorEmployee.WorkGroupId.HasValue)
+        {
+            workGroupIds.Add(supervisorEmployee.WorkGroupId.Value);
+        }
+        else if (supervisorEmployee.DepartmentId.HasValue)
+        {
+            departmentIds.Add(supervisorEmployee.DepartmentId.Value);
         }
 
         return (departmentIds, workGroupIds);
@@ -2275,7 +2615,9 @@ public sealed class AttendanceService
             RequestId: punchEvent.RequestId);
     }
 
-    private static AttendanceRecordSummaryDto MapSummary(AttendanceRecord r) => new(
+    private static AttendanceRecordSummaryDto MapSummary(
+        AttendanceRecord r,
+        bool projectOverdueAsIncomplete = false) => new(
         Id: r.Id,
         EmployeeId: r.EmployeeId,
         PersonnelCode: r.Employee.PersonnelCode,
@@ -2291,10 +2633,10 @@ public sealed class AttendanceService
         CheckOutIran: IranTimeZoneHelper.FormatIranDisplay(r.CheckOutUtc),
         CheckInClaimedDeviceUtc: r.CheckInClaimedDeviceUtc,
         CheckOutClaimedDeviceUtc: r.CheckOutClaimedDeviceUtc,
-        Status: r.Status,
+        Status: projectOverdueAsIncomplete ? AttendanceRecordStatus.Incomplete : r.Status,
         SourceType: r.SourceType,
         SyncStatus: r.SyncStatus,
-        IsIncompleteFlagged: r.IsIncompleteFlagged,
+        IsIncompleteFlagged: projectOverdueAsIncomplete || r.IsIncompleteFlagged,
         IsTemporary: r.IsTemporary,
         RequiresManagerApproval: r.RequiresManagerApproval,
         AssignedShiftId: r.AssignedShiftId,

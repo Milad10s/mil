@@ -590,11 +590,645 @@ public sealed class AttendanceTests : IAsyncLifetime
         await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
     }
 
+    [Fact]
+    public async Task OfflineSync_Phase1_ShouldUseClaimedTimeOnRecord_PreserveServerReceiptTime_EnforceBoundsCooldownAndOverdueCheckoutWithAudit()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.syncp1", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.14");
+
+        var dept = await CreateDepartmentAsync(gmClient, "SYNCP1-D1", "واحد همگامسازی فاز ۱");
+        var emp = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.syncp1", "09123008001", SystemRoles.Employee, dept.Id);
+        var empClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.111");
+
+        // 1. Valid offline batch: CheckIn (-3h) & CheckOut (-1h) synced together at serverNow
+        var serverNow = _factory.Clock.UtcNow;
+        var claimedIn = serverNow.AddHours(-3);
+        var claimedOut = serverNow.AddHours(-1);
+
+        var batchResp = await empClient.PostAsJsonAsync("/api/v1/attendance/offline-sync", new OfflineAttendanceSyncRequest(
+        [
+            new OfflineAttendanceEventItem("p1-evt-in-001", "p1-idem-in-001", AttendanceEventType.CheckIn, claimedIn),
+            new OfflineAttendanceEventItem("p1-evt-out-001", "p1-idem-out-001", AttendanceEventType.CheckOut, claimedOut)
+        ]));
+        Assert.Equal(HttpStatusCode.OK, batchResp.StatusCode);
+        var batchBody = (await batchResp.Content.ReadFromJsonAsync<OfflineAttendanceSyncResponse>())!;
+        Assert.Equal(2, batchBody.SyncedCount);
+        Assert.Equal(0, batchBody.RejectedCount);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var rec = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.EmployeeId == emp.User.EmployeeId);
+            Assert.Equal(AttendanceRecordStatus.Completed, rec.Status);
+            Assert.Equal(claimedIn, rec.CheckInUtc);
+            Assert.Equal(claimedOut, rec.CheckOutUtc);
+            Assert.Equal(claimedIn, rec.CheckInClaimedDeviceUtc);
+            Assert.Equal(claimedOut, rec.CheckOutClaimedDeviceUtc);
+            Assert.NotEqual(rec.CheckInUtc, rec.CheckOutUtc);
+
+            var events = await db.AttendanceEvents.AsNoTracking().Where(e => e.AttendanceRecordId == rec.Id).ToListAsync();
+            Assert.Equal(2, events.Count);
+            Assert.All(events, e => Assert.Equal(serverNow, e.ServerRecordedAtUtc));
+
+            var syncRows = await db.AttendanceSyncRecords.AsNoTracking().Where(s => s.EmployeeId == emp.User.EmployeeId).ToListAsync();
+            Assert.All(syncRows, s => Assert.Equal(serverNow, s.ServerReceivedAtUtc));
+        }
+
+        // 2. Invalid bounds (future > 5m, expired > 14d), cooldown violation (<60s), and invalid checkout ordering (<= check-in)
+        _factory.Clock.Advance(TimeSpan.FromHours(1));
+        var now2 = _factory.Clock.UtcNow;
+        var validIn2 = now2.AddMinutes(-10);
+
+        var boundsResp = await empClient.PostAsJsonAsync("/api/v1/attendance/offline-sync", new OfflineAttendanceSyncRequest(
+        [
+            new OfflineAttendanceEventItem("p1-evt-future-01", "p1-idem-future-01", AttendanceEventType.CheckIn, now2.AddMinutes(10)),
+            new OfflineAttendanceEventItem("p1-evt-old-01", "p1-idem-old-01", AttendanceEventType.CheckIn, now2.AddDays(-15)),
+            new OfflineAttendanceEventItem("p1-evt-in-002", "p1-idem-in-002", AttendanceEventType.CheckIn, validIn2),
+            new OfflineAttendanceEventItem("p1-evt-cooldown-01", "p1-idem-cooldown-01", AttendanceEventType.CheckIn, validIn2.AddSeconds(20)),
+            new OfflineAttendanceEventItem("p1-evt-badout-01", "p1-idem-badout-01", AttendanceEventType.CheckOut, validIn2)
+        ]));
+        Assert.Equal(HttpStatusCode.OK, boundsResp.StatusCode);
+        var boundsBody = (await boundsResp.Content.ReadFromJsonAsync<OfflineAttendanceSyncResponse>())!;
+        Assert.Equal(1, boundsBody.SyncedCount);
+        Assert.Equal(4, boundsBody.RejectedCount);
+        Assert.Equal(AttendanceSyncStatus.SyncRejected, boundsBody.Results.Single(r => r.ClientEventId == "p1-evt-future-01").SyncStatus);
+        Assert.Equal(AttendanceSyncStatus.SyncRejected, boundsBody.Results.Single(r => r.ClientEventId == "p1-evt-old-01").SyncStatus);
+        Assert.Equal(AttendanceSyncStatus.SyncRejected, boundsBody.Results.Single(r => r.ClientEventId == "p1-evt-cooldown-01").SyncStatus);
+        Assert.Equal(AttendanceSyncStatus.SyncRejected, boundsBody.Results.Single(r => r.ClientEventId == "p1-evt-badout-01").SyncStatus);
+        var openRecordId = boundsBody.Results.Single(r => r.ClientEventId == "p1-evt-in-002").AttendanceRecordId!.Value;
+
+        // 3. Overdue open record (20h later) + offline CheckOut -> MUST flag Incomplete, write AuditLog, and reject silent close
+        _factory.Clock.Advance(TimeSpan.FromHours(20));
+        var overdueOutTime = _factory.Clock.UtcNow.AddMinutes(-5);
+        var overdueOutResp = await empClient.PostAsJsonAsync("/api/v1/attendance/offline-sync", new OfflineAttendanceSyncRequest(
+        [
+            new OfflineAttendanceEventItem("p1-evt-overdue-out", "p1-idem-overdue-out", AttendanceEventType.CheckOut, overdueOutTime)
+        ]));
+        Assert.Equal(HttpStatusCode.OK, overdueOutResp.StatusCode);
+        var overdueOutBody = (await overdueOutResp.Content.ReadFromJsonAsync<OfflineAttendanceSyncResponse>())!;
+        Assert.Equal(0, overdueOutBody.SyncedCount);
+        Assert.Equal(1, overdueOutBody.RejectedCount);
+        Assert.Equal(AttendanceSyncStatus.SyncRejected, overdueOutBody.Results[0].SyncStatus);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var overdueRec = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == openRecordId);
+            Assert.Equal(AttendanceRecordStatus.Incomplete, overdueRec.Status);
+            Assert.True(overdueRec.IsIncompleteFlagged);
+            Assert.Null(overdueRec.CheckOutUtc);
+
+            Assert.True(await db.AuditLogs.AsNoTracking().AnyAsync(a =>
+                a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED" &&
+                a.RecordId == openRecordId.ToString()));
+        }
+
+        // 4. Overdue open record + offline CheckIn -> flags stale open record as Incomplete with AuditLog, and opens new record
+        var staleInTime = _factory.Clock.UtcNow;
+        var openResp = await empClient.PostAsJsonAsync("/api/v1/attendance/offline-sync", new OfflineAttendanceSyncRequest(
+        [
+            new OfflineAttendanceEventItem("p1-evt-in-003", "p1-idem-in-003", AttendanceEventType.CheckIn, staleInTime)
+        ]));
+        Assert.Equal(HttpStatusCode.OK, openResp.StatusCode);
+        var staleRecordId = (await openResp.Content.ReadFromJsonAsync<OfflineAttendanceSyncResponse>())!.Results[0].AttendanceRecordId!.Value;
+
+        _factory.Clock.Advance(TimeSpan.FromHours(20));
+        var nextInResp = await empClient.PostAsJsonAsync("/api/v1/attendance/offline-sync", new OfflineAttendanceSyncRequest(
+        [
+            new OfflineAttendanceEventItem("p1-evt-in-004", "p1-idem-in-004", AttendanceEventType.CheckIn, _factory.Clock.UtcNow)
+        ]));
+        Assert.Equal(HttpStatusCode.OK, nextInResp.StatusCode);
+        var nextInBody = (await nextInResp.Content.ReadFromJsonAsync<OfflineAttendanceSyncResponse>())!;
+        Assert.Equal(1, nextInBody.SyncedCount);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var staleRec = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == staleRecordId);
+            Assert.Equal(AttendanceRecordStatus.Incomplete, staleRec.Status);
+            Assert.True(await db.AuditLogs.AsNoTracking().AnyAsync(a =>
+                a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED" &&
+                a.RecordId == staleRecordId.ToString()));
+        }
+    }
+
+    [Fact]
+    public async Task NetworkPolicy_MultipleForwardedForHeaders_ShouldPreventSpoofingThroughTrustedProxy()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.xff1", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.15");
+
+        var dept = await CreateDepartmentAsync(gmClient, "XFF-D1", "واحد تست پروکسی");
+        var emp = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.xff1", "09123008002", SystemRoles.Employee, dept.Id);
+
+        // 1. Trusted proxy (127.0.0.1) receives TWO X-Forwarded-For headers: spoofed LAN first, real public IP second -> MUST be 403 Forbidden
+        var proxyClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "127.0.0.1");
+        using (var spoofReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/attendance/check-in"))
+        {
+            spoofReq.Headers.TryAddWithoutValidation("X-Forwarded-For", new[] { "192.168.50.99", "203.0.113.77" });
+            spoofReq.Content = JsonContent.Create(new AttendancePunchRequest("idem-multi-xff-spoof-01"));
+            var spoofResp = await proxyClient.SendAsync(spoofReq);
+            Assert.Equal(HttpStatusCode.Forbidden, spoofResp.StatusCode);
+        }
+
+        // 2. Trusted proxy receives malformed second X-Forwarded-For header -> MUST fail closed (403 Forbidden)
+        using (var malformedReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/attendance/check-in"))
+        {
+            malformedReq.Headers.TryAddWithoutValidation("X-Forwarded-For", new[] { "192.168.50.99", "not-an-ip" });
+            malformedReq.Content = JsonContent.Create(new AttendancePunchRequest("idem-multi-xff-bad-01"));
+            var malformedResp = await proxyClient.SendAsync(malformedReq);
+            Assert.Equal(HttpStatusCode.Forbidden, malformedResp.StatusCode);
+        }
+
+        // 3. Trusted proxy appends real Factory LAN IP in second header -> MUST succeed (201 Created)
+        using (var validReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/attendance/check-in"))
+        {
+            validReq.Headers.TryAddWithoutValidation("X-Forwarded-For", new[] { "203.0.113.77", "192.168.50.25" });
+            validReq.Content = JsonContent.Create(new AttendancePunchRequest("idem-multi-xff-ok-01"));
+            var validResp = await proxyClient.SendAsync(validReq);
+            Assert.Equal(HttpStatusCode.Created, validResp.StatusCode);
+            var body = (await validResp.Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+            Assert.Equal("192.168.50.25", body.ResolvedClientIp);
+            Assert.Equal(NetworkZone.FactoryInternalNetwork, body.NetworkZone);
+        }
+    }
+
+    [Fact]
+    public async Task TemporaryAttendance_ShouldEnforceFactoryLanForSupervisor_AndLanOrVpnForGeneralManager()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.tmpnet", "StrongPass#2026!");
+        var gmLanClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.16");
+
+        var dept = await CreateDepartmentAsync(gmLanClient, "TMPNET-D1", "واحد تست شبکه موقت");
+        var emp = await InviteRegisterAndLoginAsync(gmLanClient, anonClient, "emp.tmpnet", "09123008003", SystemRoles.Employee, dept.Id);
+        var sup = await InviteRegisterAndLoginAsync(gmLanClient, anonClient, "sup.tmpnet", "09123008004", SystemRoles.Supervisor, dept.Id);
+
+        var tempIn = _factory.Clock.UtcNow.AddHours(-2);
+        var tempOut = _factory.Clock.UtcNow.AddHours(-1);
+
+        // 1. Supervisor from Public IP -> 403 Forbidden
+        var supPublicClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "203.0.113.55");
+        var supPublicResp = await supPublicClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(emp.User.EmployeeId!.Value, tempIn, tempOut, "تلاش سرپرست از اینترنت عمومی", "tmpnet-sup-pub-01"));
+        Assert.Equal(HttpStatusCode.Forbidden, supPublicResp.StatusCode);
+
+        // 2. Supervisor from Manager VPN -> 403 Forbidden (Supervisors are restricted to Factory LAN only)
+        var supVpnClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "172.20.1.14");
+        var supVpnResp = await supVpnClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(emp.User.EmployeeId!.Value, tempIn, tempOut, "تلاش سرپرست از VPN مدیران", "tmpnet-sup-vpn-01"));
+        Assert.Equal(HttpStatusCode.Forbidden, supVpnResp.StatusCode);
+
+        // 3. Supervisor from Factory LAN -> 201 Created
+        var supLanClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.61");
+        var supLanResp = await supLanClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(emp.User.EmployeeId!.Value, tempIn, tempOut, "ثبت موقت سرپرست از شبکه کارخانه", "tmpnet-sup-lan-01"));
+        Assert.Equal(HttpStatusCode.Created, supLanResp.StatusCode);
+
+        // 4. GM from Public IP -> 403 Forbidden
+        var gmPublicClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "203.0.113.55");
+        var gmPublicResp = await gmPublicClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(emp.User.EmployeeId!.Value, tempIn.AddDays(-1), tempOut.AddDays(-1), "تلاش مدیر از اینترنت عمومی", "tmpnet-gm-pub-01"));
+        Assert.Equal(HttpStatusCode.Forbidden, gmPublicResp.StatusCode);
+
+        // 5. GM from Manager VPN -> 201 Created
+        var gmVpnClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "172.20.1.14");
+        var gmVpnResp = await gmVpnClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(emp.User.EmployeeId!.Value, tempIn.AddDays(-1), tempOut.AddDays(-1), "ثبت موقت مدیر از VPN مجاز", "tmpnet-gm-vpn-01"));
+        Assert.Equal(HttpStatusCode.Created, gmVpnResp.StatusCode);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+        var denialCount = await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_TEMPORARY_NETWORK_DENIED" && a.IsSecurityEvent);
+        Assert.Equal(3, denialCount);
+    }
+
+    [Fact]
+    public async Task IncompleteAttendance_GetShouldBeStrictlyReadOnly_AndPostDetectShouldBeGeneralManagerOnly()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.incro", "StrongPass#2026!");
+        var gmLanClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.17");
+
+        var deptA = await CreateDepartmentAsync(gmLanClient, "INCRO-A", "واحد ناقص الف");
+        var deptB = await CreateDepartmentAsync(gmLanClient, "INCRO-B", "واحد ناقص ب");
+
+        var empA = await InviteRegisterAndLoginAsync(gmLanClient, anonClient, "emp.incro.a", "09123008005", SystemRoles.Employee, deptA.Id);
+        var empB = await InviteRegisterAndLoginAsync(gmLanClient, anonClient, "emp.incro.b", "09123008006", SystemRoles.Employee, deptB.Id);
+        var supA = await InviteRegisterAndLoginAsync(gmLanClient, anonClient, "sup.incro.a", "09123008007", SystemRoles.Supervisor, deptA.Id);
+
+        var empAClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), empA.AccessToken), "192.168.50.121");
+        var empBClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), empB.AccessToken), "192.168.50.122");
+        var supAClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), supA.AccessToken), "192.168.50.123");
+
+        var punchA = (await (await empAClient.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("idem-incro-a-01"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        var punchB = (await (await empBClient.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("idem-incro-b-01"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+
+        _factory.Clock.Advance(TimeSpan.FromHours(20));
+
+        // 1. Supervisor calls GET /incomplete -> sees ONLY Dept A's overdue record and mutates ZERO database rows
+        var supGetResp = await supAClient.GetAsync("/api/v1/attendance/incomplete?page=1&pageSize=20");
+        Assert.Equal(HttpStatusCode.OK, supGetResp.StatusCode);
+        var supList = (await supGetResp.Content.ReadFromJsonAsync<PagedResult<AttendanceRecordSummaryDto>>())!;
+        Assert.Contains(supList.Items, r => r.Id == punchA.AttendanceRecordId && r.Status == AttendanceRecordStatus.Incomplete);
+        Assert.DoesNotContain(supList.Items, r => r.Id == punchB.AttendanceRecordId);
+
+        // 2. GM calls GET /incomplete -> sees BOTH overdue records and STILL mutates ZERO database rows
+        var gmGetResp = await gmLanClient.GetAsync("/api/v1/attendance/incomplete?page=1&pageSize=20");
+        Assert.Equal(HttpStatusCode.OK, gmGetResp.StatusCode);
+        var gmList = (await gmGetResp.Content.ReadFromJsonAsync<PagedResult<AttendanceRecordSummaryDto>>())!;
+        Assert.Contains(gmList.Items, r => r.Id == punchA.AttendanceRecordId);
+        Assert.Contains(gmList.Items, r => r.Id == punchB.AttendanceRecordId);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var recA = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == punchA.AttendanceRecordId);
+            var recB = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == punchB.AttendanceRecordId);
+            Assert.Equal(AttendanceRecordStatus.Open, recA.Status);
+            Assert.False(recA.IsIncompleteFlagged);
+            Assert.Equal(AttendanceRecordStatus.Open, recB.Status);
+            Assert.False(recB.IsIncompleteFlagged);
+            Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED"));
+        }
+
+        // 3. Supervisor CANNOT call POST /incomplete/detect (403 Forbidden)
+        Assert.Equal(HttpStatusCode.Forbidden, (await supAClient.PostAsync("/api/v1/attendance/incomplete/detect", null)).StatusCode);
+
+        // 4. GM from Public IP CANNOT call POST /incomplete/detect (403 Forbidden)
+        var gmPublicClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "203.0.113.88");
+        Assert.Equal(HttpStatusCode.Forbidden, (await gmPublicClient.PostAsync("/api/v1/attendance/incomplete/detect", null)).StatusCode);
+
+        // 5. GM from Manager VPN calls POST /incomplete/detect -> persists Incomplete status and writes AuditLogs
+        var gmVpnClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "172.20.2.10");
+        var detectResp = await gmVpnClient.PostAsync("/api/v1/attendance/incomplete/detect", null);
+        Assert.Equal(HttpStatusCode.OK, detectResp.StatusCode);
+        var detected = (await detectResp.Content.ReadFromJsonAsync<IncompleteAttendanceDetectionResponse>())!;
+        Assert.Equal(2, detected.FlaggedCount);
+        Assert.Contains(punchA.AttendanceRecordId, detected.FlaggedRecordIds);
+        Assert.Contains(punchB.AttendanceRecordId, detected.FlaggedRecordIds);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var recA = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == punchA.AttendanceRecordId);
+            var recB = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == punchB.AttendanceRecordId);
+            Assert.Equal(AttendanceRecordStatus.Incomplete, recA.Status);
+            Assert.True(recA.IsIncompleteFlagged);
+            Assert.Equal(AttendanceRecordStatus.Incomplete, recB.Status);
+            Assert.True(recB.IsIncompleteFlagged);
+            Assert.Equal(2, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED"));
+        }
+    }
+
+    [Fact]
+    public async Task SupervisorScope_ShouldRestrictToExplicitAssignments_AndFallbackToWorkGroupBeforeDepartment()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.scope1", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.18");
+
+        var dept = await CreateDepartmentAsync(gmClient, "SCP-D1", "سالن بزرگ تولید");
+
+        // Register explicit supervisor belonging to dept (later assigned ONLY as supervisor of WG1)
+        var supExplicit = await InviteRegisterAndLoginAsync(gmClient, anonClient, "sup.explicit", "09123008010", SystemRoles.Supervisor, dept.Id);
+        var wg1 = await CreateWorkGroupAsync(gmClient, "SCP-WG1", "گروه کاری ۱", dept.Id, supExplicit.User.EmployeeId);
+        var wg2 = await CreateWorkGroupAsync(gmClient, "SCP-WG2", "گروه کاری ۲", dept.Id, null);
+
+        var empWg1 = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.wg1", "09123008011", SystemRoles.Employee, dept.Id, wg1.Id);
+        var empWg2 = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.wg2", "09123008012", SystemRoles.Employee, dept.Id, wg2.Id);
+
+        // Register fallback supervisor belonging to (dept, wg2) with NO explicit SupervisorEmployeeId assignment
+        var supFallback = await InviteRegisterAndLoginAsync(gmClient, anonClient, "sup.fallback", "09123008013", SystemRoles.Supervisor, dept.Id, wg2.Id);
+
+        var empWg1Client = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), empWg1.AccessToken), "192.168.50.131");
+        var empWg2Client = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), empWg2.AccessToken), "192.168.50.132");
+        var supExplicitClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), supExplicit.AccessToken), "192.168.50.133");
+        var supFallbackClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), supFallback.AccessToken), "192.168.50.134");
+
+        var punchWg1 = (await (await empWg1Client.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("idem-scp-wg1-01"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        var punchWg2 = (await (await empWg2Client.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("idem-scp-wg2-01"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+
+        // 1. supExplicit is explicitly assigned to WG1 ONLY -> MUST NOT inherit all of dept (cannot access empWg2 in same dept)
+        Assert.Equal(HttpStatusCode.OK, (await supExplicitClient.GetAsync($"/api/v1/attendance/{punchWg1.AttendanceRecordId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await supExplicitClient.GetAsync($"/api/v1/attendance/{punchWg2.AttendanceRecordId}")).StatusCode);
+
+        var expList = (await (await supExplicitClient.GetAsync("/api/v1/attendance?page=1&pageSize=50")).Content.ReadFromJsonAsync<PagedResult<AttendanceRecordSummaryDto>>())!;
+        Assert.Contains(expList.Items, r => r.Id == punchWg1.AttendanceRecordId);
+        Assert.DoesNotContain(expList.Items, r => r.Id == punchWg2.AttendanceRecordId);
+
+        var expTempDenied = await supExplicitClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(empWg2.User.EmployeeId!.Value, _factory.Clock.UtcNow.AddHours(-2), _factory.Clock.UtcNow.AddHours(-1), "تلاش ثبت موقت برای گروه دیگر در همان واحد", "idem-scp-temp-deny"));
+        Assert.Equal(HttpStatusCode.Forbidden, expTempDenied.StatusCode);
+
+        var expTempAllowed = await supExplicitClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(empWg1.User.EmployeeId!.Value, _factory.Clock.UtcNow.AddHours(-2), _factory.Clock.UtcNow.AddHours(-1), "ثبت موقت مجاز برای گروه کاری منصوب‌شده", "idem-scp-temp-ok"));
+        Assert.Equal(HttpStatusCode.Created, expTempAllowed.StatusCode);
+
+        // 2. supFallback has no explicit assignment -> falls back to WorkGroupId (WG2) BEFORE DepartmentId (cannot access empWg1)
+        Assert.Equal(HttpStatusCode.OK, (await supFallbackClient.GetAsync($"/api/v1/attendance/{punchWg2.AttendanceRecordId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await supFallbackClient.GetAsync($"/api/v1/attendance/{punchWg1.AttendanceRecordId}")).StatusCode);
+
+        var fbList = (await (await supFallbackClient.GetAsync("/api/v1/attendance?page=1&pageSize=50")).Content.ReadFromJsonAsync<PagedResult<AttendanceRecordSummaryDto>>())!;
+        Assert.Contains(fbList.Items, r => r.Id == punchWg2.AttendanceRecordId);
+        Assert.DoesNotContain(fbList.Items, r => r.Id == punchWg1.AttendanceRecordId);
+    }
+
+    [Fact]
+    public async Task TemporaryAttendanceReview_WithoutCheckOut_WhenOpenRecordExists_ShouldReturnConflictWithout500_AndPreserveIntegrity()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.tmpopen", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.19");
+
+        var dept = await CreateDepartmentAsync(gmClient, "TMPOPEN-D1", "واحد تعارض تردد باز");
+        var emp = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.tmpopen", "09123009001", SystemRoles.Employee, dept.Id);
+        var sup = await InviteRegisterAndLoginAsync(gmClient, anonClient, "sup.tmpopen", "09123009002", SystemRoles.Supervisor, dept.Id);
+
+        var empClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.141");
+        var supClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.142");
+
+        // Employee already has an active Open record
+        var openCheckInResp = await empClient.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("idem-tmpopen-in-01"));
+        Assert.Equal(HttpStatusCode.Created, openCheckInResp.StatusCode);
+
+        // Supervisor registers temporary attendance WITHOUT CheckOutUtc
+        var tempNoOutResp = await supClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(
+                emp.User.EmployeeId!.Value,
+                _factory.Clock.UtcNow.AddMinutes(-30),
+                null,
+                "تردد موقت بدون خروج در زمان وجود تردد باز",
+                "idem-tmpopen-noout-01"));
+        Assert.Equal(HttpStatusCode.Created, tempNoOutResp.StatusCode);
+        var tempNoOut = (await tempNoOutResp.Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+        Assert.Equal(AttendanceRecordStatus.PendingManagerApproval, tempNoOut.Status);
+
+        // GM approval of temporary attendance without CheckOutUtc MUST return 409 Conflict (NOT 500)
+        var approveConflictResp = await gmClient.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempNoOut.Id}/review",
+            new AttendanceDecisionRequest(true, "تلاش تأیید هنگام وجود تردد باز"));
+        Assert.Equal(HttpStatusCode.Conflict, approveConflictResp.StatusCode);
+
+        // Verify data integrity: temporary record remains PendingManagerApproval with 0 reviews
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var reloaded = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == tempNoOut.Id);
+            Assert.Equal(AttendanceRecordStatus.PendingManagerApproval, reloaded.Status);
+            Assert.True(reloaded.RequiresManagerApproval);
+            Assert.Equal(0, await db.AttendanceReviews.AsNoTracking().CountAsync(rv => rv.AttendanceRecordId == tempNoOut.Id));
+        }
+
+        // GM rejection of the same temporary record succeeds cleanly
+        var rejectResp = await gmClient.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempNoOut.Id}/review",
+            new AttendanceDecisionRequest(false, "به‌دلیل وجود تردد باز فعال رد شد"));
+        Assert.Equal(HttpStatusCode.OK, rejectResp.StatusCode);
+        var rejected = (await rejectResp.Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+        Assert.Equal(AttendanceRecordStatus.Rejected, rejected.Status);
+
+        // Temporary attendance WITH CheckOutUtc can still be approved to Completed even while Open record exists
+        var tempWithOutResp = await supClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(
+                emp.User.EmployeeId!.Value,
+                _factory.Clock.UtcNow.AddDays(-1).AddHours(-4),
+                _factory.Clock.UtcNow.AddDays(-1).AddHours(-1),
+                "تردد موقت کامل روز قبل",
+                "idem-tmpopen-with-out-01"));
+        Assert.Equal(HttpStatusCode.Created, tempWithOutResp.StatusCode);
+        var tempWithOut = (await tempWithOutResp.Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+
+        var approveCompletedResp = await gmClient.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempWithOut.Id}/review",
+            new AttendanceDecisionRequest(true, "تأیید تردد موقت کامل"));
+        Assert.Equal(HttpStatusCode.OK, approveCompletedResp.StatusCode);
+        var approvedCompleted = (await approveCompletedResp.Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+        Assert.Equal(AttendanceRecordStatus.Completed, approvedCompleted.Status);
+
+        // Once employee closes their Open record, a new temporary attendance without CheckOutUtc approves cleanly to Open
+        var tempNoOut2Resp = await supClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(
+                emp.User.EmployeeId!.Value,
+                _factory.Clock.UtcNow.AddMinutes(-10),
+                null,
+                "تردد موقت بدون خروج پس از بسته شدن تردد قبلی",
+                "idem-tmpopen-noout-02"));
+        Assert.Equal(HttpStatusCode.Created, tempNoOut2Resp.StatusCode);
+        var tempNoOut2 = (await tempNoOut2Resp.Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+
+        _factory.Clock.Advance(TimeSpan.FromMinutes(15));
+        var closeOpenResp = await empClient.PostAsJsonAsync("/api/v1/attendance/check-out", new AttendancePunchRequest("idem-tmpopen-out-01"));
+        Assert.Equal(HttpStatusCode.OK, closeOpenResp.StatusCode);
+
+        var approveNowOpenResp = await gmClient.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempNoOut2.Id}/review",
+            new AttendanceDecisionRequest(true, "پس از ثبت خروج قبلی تأیید شد"));
+        Assert.Equal(HttpStatusCode.OK, approveNowOpenResp.StatusCode);
+        var approvedNowOpen = (await approveNowOpenResp.Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+        Assert.Equal(AttendanceRecordStatus.Open, approvedNowOpen.Status);
+    }
+
+    [Fact]
+    public async Task CorrectionRequest_PartialUniqueIndex_And_ConcurrentSubmission_ShouldAllowOnlySinglePendingRequest()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.corrp2", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.20");
+
+        var dept = await CreateDepartmentAsync(gmClient, "CORRP2-D1", "واحد هم‌زمانی اصلاح");
+        var emp = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.corrp2", "09123009003", SystemRoles.Employee, dept.Id);
+        var empClient1 = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.143");
+        var empClient2 = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.144");
+
+        var checkIn = (await (await empClient1.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("idem-corrp2-in"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        _factory.Clock.Advance(TimeSpan.FromHours(6));
+        await empClient1.PostAsJsonAsync("/api/v1/attendance/check-out", new AttendancePunchRequest("idem-corrp2-out"));
+
+        var req1 = new CreateAttendanceCorrectionRequest(checkIn.AttendanceRecordId, checkIn.ServerRecordedAtUtc.AddMinutes(-15), null, "درخواست اصلاح هم‌زمان اول");
+        var req2 = new CreateAttendanceCorrectionRequest(checkIn.AttendanceRecordId, checkIn.ServerRecordedAtUtc.AddMinutes(-10), null, "درخواست اصلاح هم‌زمان دوم");
+
+        // 1. Two concurrent correction requests on the same record -> exactly ONE 201 Created and ONE 409 Conflict
+        var t1 = empClient1.PostAsJsonAsync("/api/v1/attendance/corrections", req1);
+        var t2 = empClient2.PostAsJsonAsync("/api/v1/attendance/corrections", req2);
+        var responses = await Task.WhenAll(t1, t2);
+        var statuses = responses.Select(r => r.StatusCode).OrderBy(s => (int)s).ToArray();
+
+        Assert.Equal([HttpStatusCode.Created, HttpStatusCode.Conflict], statuses);
+
+        Guid pendingCorrectionId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var pendingList = await db.AttendanceCorrectionRequests
+                .AsNoTracking()
+                .Where(c => c.AttendanceRecordId == checkIn.AttendanceRecordId && c.Status == AttendanceCorrectionStatus.Pending)
+                .ToListAsync();
+            Assert.Single(pendingList);
+            pendingCorrectionId = pendingList[0].Id;
+
+            // 2. Database-level partial unique index MUST reject a second Pending row for the same AttendanceRecordId
+            db.AttendanceCorrectionRequests.Add(new ABRESAN.Domain.Entities.AttendanceCorrectionRequest
+            {
+                AttendanceRecordId = checkIn.AttendanceRecordId,
+                EmployeeId = emp.User.EmployeeId!.Value,
+                RequestedByUserId = emp.User.Id,
+                OriginalCheckInUtc = checkIn.ServerRecordedAtUtc,
+                ProposedCheckInUtc = checkIn.ServerRecordedAtUtc.AddMinutes(-5),
+                Reason = "تست مستقیم قید یکتای جزئی در PostgreSQL",
+                Status = AttendanceCorrectionStatus.Pending,
+                RequestedAtUtc = DateTimeOffset.UtcNow,
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            });
+
+            var dbEx = await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
+            var pgEx = Assert.IsAssignableFrom<System.Data.Common.DbException>(dbEx.InnerException);
+            Assert.Equal("23505", pgEx.SqlState);
+        }
+
+        // 3. After GM rejects the Pending correction, a new Pending correction request MUST be allowed (proving partial filter)
+        var rejectResp = await gmClient.PostAsJsonAsync($"/api/v1/attendance/corrections/{pendingCorrectionId}/review",
+            new AttendanceDecisionRequest(false, "رد درخواست اول برای بررسی امکان ثبت درخواست جدید"));
+        Assert.Equal(HttpStatusCode.OK, rejectResp.StatusCode);
+
+        var nextCorrectionResp = await empClient1.PostAsJsonAsync("/api/v1/attendance/corrections",
+            new CreateAttendanceCorrectionRequest(checkIn.AttendanceRecordId, checkIn.ServerRecordedAtUtc.AddMinutes(-5), null, "درخواست اصلاح جدید پس از رد درخواست قبلی"));
+        Assert.Equal(HttpStatusCode.Created, nextCorrectionResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task ConcurrentGeneralManagerDecisions_OnCorrection_Incomplete_And_Temporary_ShouldPreventContradictoryReviews()
+    {
+        var anonClient = _factory.CreateClient();
+
+        using var bootReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/bootstrap/general-managers");
+        bootReq.Headers.Add("X-Bootstrap-Secret", _factory.TestBootstrapSecret);
+        bootReq.Content = JsonContent.Create(new BootstrapGeneralManagersRequest(
+        [
+            new BootstrapGeneralManagerInput("gm.race.p2a", "09123009011", "gmrace1@abresan.local", "StrongPass#2026!", "مدیر", "اول", null),
+            new BootstrapGeneralManagerInput("gm.race.p2b", "09123009012", "gmrace2@abresan.local", "StrongPass#2026!", "مدیر", "دوم", null)
+        ]));
+        (await anonClient.SendAsync(bootReq)).EnsureSuccessStatusCode();
+
+        var gm1 = (await (await anonClient.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest("gm.race.p2a", "StrongPass#2026!", "dev-gmrace-1", "Test"))).Content.ReadFromJsonAsync<LoginResponse>())!;
+        var gm2 = (await (await anonClient.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest("gm.race.p2b", "StrongPass#2026!", "dev-gmrace-2", "Test"))).Content.ReadFromJsonAsync<LoginResponse>())!;
+
+        var gm1Client = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm1.AccessToken), "192.168.50.21");
+        var gm2Client = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm2.AccessToken), "172.20.2.21");
+
+        var dept = await CreateDepartmentAsync(gm1Client, "GMRACE-D1", "واحد تست هم‌زمانی مدیران");
+        var emp = await InviteRegisterAndLoginAsync(gm1Client, anonClient, "emp.gmrace", "09123009013", SystemRoles.Employee, dept.Id);
+        var sup = await InviteRegisterAndLoginAsync(gm1Client, anonClient, "sup.gmrace", "09123009014", SystemRoles.Supervisor, dept.Id);
+
+        var empClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.145");
+        var supClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.146");
+
+        // --- Scenario A: Contradictory simultaneous GM decisions on a Correction Request ---
+        var completedPunch = (await (await empClient.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("idem-gmrace-in-1"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        _factory.Clock.Advance(TimeSpan.FromHours(5));
+        await empClient.PostAsJsonAsync("/api/v1/attendance/check-out", new AttendancePunchRequest("idem-gmrace-out-1"));
+
+        var corrCreateResp = await empClient.PostAsJsonAsync("/api/v1/attendance/corrections",
+            new CreateAttendanceCorrectionRequest(completedPunch.AttendanceRecordId, completedPunch.ServerRecordedAtUtc.AddMinutes(-10), null, "درخواست اصلاح برای آزمون رقابت مدیران"));
+        Assert.Equal(HttpStatusCode.Created, corrCreateResp.StatusCode);
+        var corr = (await corrCreateResp.Content.ReadFromJsonAsync<AttendanceCorrectionRequestDto>())!;
+
+        var corrRace = await Task.WhenAll(
+            gm1Client.PostAsJsonAsync($"/api/v1/attendance/corrections/{corr.Id}/review", new AttendanceDecisionRequest(true, "تأیید توسط مدیر اول")),
+            gm2Client.PostAsJsonAsync($"/api/v1/attendance/corrections/{corr.Id}/review", new AttendanceDecisionRequest(false, "رد توسط مدیر دوم")));
+        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Conflict], corrRace.Select(r => r.StatusCode).OrderBy(s => (int)s).ToArray());
+
+        // --- Scenario B: Contradictory simultaneous GM decisions on an Incomplete Record ---
+        _factory.Clock.Advance(TimeSpan.FromHours(2));
+        var incompletePunch = (await (await empClient.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("idem-gmrace-in-2"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        _factory.Clock.Advance(TimeSpan.FromHours(20));
+
+        var incRace = await Task.WhenAll(
+            gm1Client.PostAsJsonAsync($"/api/v1/attendance/{incompletePunch.AttendanceRecordId}/resolve-incomplete",
+                new ResolveIncompleteAttendanceRequest(incompletePunch.ServerRecordedAtUtc.AddHours(8), "تعیین تکلیف با خروج توسط مدیر اول")),
+            gm2Client.PostAsJsonAsync($"/api/v1/attendance/{incompletePunch.AttendanceRecordId}/resolve-incomplete",
+                new ResolveIncompleteAttendanceRequest(null, "تثبیت بدون خروج توسط مدیر دوم")));
+        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Conflict], incRace.Select(r => r.StatusCode).OrderBy(s => (int)s).ToArray());
+
+        // Even after resolution (whether Corrected or confirmed Incomplete without checkout), a subsequent resolution attempt MUST return 409 Conflict
+        var incReplay = await gm1Client.PostAsJsonAsync($"/api/v1/attendance/{incompletePunch.AttendanceRecordId}/resolve-incomplete",
+            new ResolveIncompleteAttendanceRequest(incompletePunch.ServerRecordedAtUtc.AddHours(7), "تلاش دوم تعیین تکلیف"));
+        Assert.Equal(HttpStatusCode.Conflict, incReplay.StatusCode);
+
+        // --- Scenario C: Contradictory simultaneous GM decisions on a Temporary Attendance Record ---
+        var tempCreateResp = await supClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(
+                emp.User.EmployeeId!.Value,
+                _factory.Clock.UtcNow.AddHours(-4),
+                _factory.Clock.UtcNow.AddHours(-1),
+                "تردد موقت برای آزمون رقابت مدیران",
+                "idem-gmrace-temp-1"));
+        Assert.Equal(HttpStatusCode.Created, tempCreateResp.StatusCode);
+        var tempRecord = (await tempCreateResp.Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+
+        var tempRace = await Task.WhenAll(
+            gm1Client.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempRecord.Id}/review", new AttendanceDecisionRequest(true, "تأیید تردد موقت توسط مدیر اول")),
+            gm2Client.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempRecord.Id}/review", new AttendanceDecisionRequest(false, "رد تردد موقت توسط مدیر دوم")));
+        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Conflict], tempRace.Select(r => r.StatusCode).OrderBy(s => (int)s).ToArray());
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+        Assert.Equal(1, await db.AttendanceReviews.AsNoTracking().CountAsync(rv => rv.AttendanceRecordId == completedPunch.AttendanceRecordId && rv.ReviewType == AttendanceReviewType.CorrectionRequestDecision));
+        Assert.Equal(1, await db.AttendanceReviews.AsNoTracking().CountAsync(rv => rv.AttendanceRecordId == incompletePunch.AttendanceRecordId && rv.ReviewType == AttendanceReviewType.IncompleteRecordResolution));
+        Assert.Equal(1, await db.AttendanceReviews.AsNoTracking().CountAsync(rv => rv.AttendanceRecordId == tempRecord.Id && rv.ReviewType == AttendanceReviewType.TemporaryEntryApproval));
+    }
+
+    [Fact]
+    public async Task ConcurrentTemporaryRegistration_WithSameIdempotencyKey_ShouldBeIdempotentWithout500()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.tmpidem", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.22");
+
+        var dept = await CreateDepartmentAsync(gmClient, "TMPIDEM-D1", "واحد هم‌زمانی موقت");
+        var emp = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.tmpidem", "09123009021", SystemRoles.Employee, dept.Id);
+        var sup = await InviteRegisterAndLoginAsync(gmClient, anonClient, "sup.tmpidem", "09123009022", SystemRoles.Supervisor, dept.Id);
+
+        var supClient1 = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.147");
+        var supClient2 = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.148");
+
+        var payload = new SupervisorTemporaryAttendanceRequest(
+            emp.User.EmployeeId!.Value,
+            _factory.Clock.UtcNow.AddHours(-3),
+            _factory.Clock.UtcNow.AddHours(-1),
+            "ثبت موقت هم‌زمان با کلید یکسان",
+            "idem-tmp-race-same-key");
+
+        var responses = await Task.WhenAll(
+            supClient1.PostAsJsonAsync("/api/v1/attendance/temporary", payload),
+            supClient2.PostAsJsonAsync("/api/v1/attendance/temporary", payload));
+
+        Assert.All(responses, r => Assert.Equal(HttpStatusCode.Created, r.StatusCode));
+        var d1 = (await responses[0].Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+        var d2 = (await responses[1].Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+        Assert.Equal(d1.Id, d2.Id);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+        Assert.Equal(1, await db.AttendanceRecords.AsNoTracking().CountAsync(r => r.EmployeeId == emp.User.EmployeeId));
+    }
+
     private static async Task<DepartmentDto> CreateDepartmentAsync(HttpClient gmClient, string code, string name)
     {
         var resp = await gmClient.PostAsJsonAsync("/api/v1/organization/departments", new CreateDepartmentRequest(code, name, null, null));
         resp.EnsureSuccessStatusCode();
         return (await resp.Content.ReadFromJsonAsync<DepartmentDto>())!;
+    }
+
+    private static async Task<WorkGroupDto> CreateWorkGroupAsync(
+        HttpClient gmClient,
+        string code,
+        string name,
+        Guid departmentId,
+        Guid? supervisorEmployeeId)
+    {
+        var resp = await gmClient.PostAsJsonAsync("/api/v1/organization/work-groups",
+            new CreateWorkGroupRequest(code, name, departmentId, supervisorEmployeeId));
+        resp.EnsureSuccessStatusCode();
+        return (await resp.Content.ReadFromJsonAsync<WorkGroupDto>())!;
     }
 
     private static async Task<LoginResponse> InviteRegisterAndLoginAsync(
@@ -603,10 +1237,11 @@ public sealed class AttendanceTests : IAsyncLifetime
         string username,
         string mobile,
         string roleCode,
-        Guid? departmentId)
+        Guid? departmentId,
+        Guid? workGroupId = null)
     {
         var invResp = await gmClient.PostAsJsonAsync("/api/v1/organization/invitations",
-            new CreateInvitationRequest(mobile, null, roleCode, departmentId, null, null, 24));
+            new CreateInvitationRequest(mobile, null, roleCode, departmentId, workGroupId, null, 24));
         invResp.EnsureSuccessStatusCode();
         var inv = (await invResp.Content.ReadFromJsonAsync<CreatedInvitationResponse>())!;
 
