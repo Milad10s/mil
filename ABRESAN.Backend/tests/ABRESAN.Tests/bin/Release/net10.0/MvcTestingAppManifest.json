@@ -1,6 +1,0 @@
-{
-  "ABRESAN.Api, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null": "\/app\/applet\/ABRESAN.Backend\/src\/ABRESAN.Api",
-  "ABRESAN.Application, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null": "\/app\/applet\/ABRESAN.Backend\/src\/ABRESAN.Application",
-  "ABRESAN.Domain, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null": "\/app\/applet\/ABRESAN.Backend\/src\/ABRESAN.Domain",
-  "ABRESAN.Infrastructure, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null": "\/app\/applet\/ABRESAN.Backend\/src\/ABRESAN.Infrastructure"
-}

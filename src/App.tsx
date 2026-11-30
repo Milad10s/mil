@@ -10,7 +10,18 @@ import rawGitignore from '/ABRESAN.Backend/.gitignore?raw';
 
 // Load all real generated files from /ABRESAN.Backend directly via Vite raw imports.
 const rawStandardFiles: Record<string, string> = {
-  ...import.meta.glob<string>('/ABRESAN.Backend/**/*', { query: '?raw', import: 'default', eager: true }),
+  ...import.meta.glob<string>(
+    [
+      '/ABRESAN.Backend/**/*',
+      '!/ABRESAN.Backend/**/bin/**',
+      '!/ABRESAN.Backend/**/obj/**',
+      '!/ABRESAN.Backend/**/TestResults/**',
+      '!/ABRESAN.Backend/**/publish/**',
+      '!/ABRESAN.Backend/**/node_modules/**',
+      '!/ABRESAN.Backend/**/.git/**',
+    ],
+    { query: '?raw', import: 'default', eager: true }
+  ),
   '/ABRESAN.Backend/Dockerfile': rawDockerfile,
   '/ABRESAN.Backend/docker/abresan-api.containerfile': rawContainerfile,
   '/ABRESAN.Backend/.dockerignore': rawDockerignore,
