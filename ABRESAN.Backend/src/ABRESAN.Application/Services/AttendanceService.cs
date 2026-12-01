@@ -107,10 +107,7 @@ public sealed class AttendanceService
             ? idempotencyKey
             : request.ClientEventId.Trim();
 
-        AuditEntryInput? auditToWrite = null;
-        AuditEntryInput? incompleteFlagAudit = null;
-
-        Result<AttendancePunchResponse> txResult;
+        Result<PunchTransactionOutcome> txResult;
         try
         {
             txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
@@ -121,36 +118,38 @@ public sealed class AttendanceService
                 var now = _clock.UtcNow;
                 var todayIran = IranTimeZoneHelper.GetIranDate(now);
 
-            // 1. Idempotency check: prevent duplicate events on network retries.
-            var existingEvent = await _db.AttendanceEvents
-                .Include(e => e.AttendanceRecord)
-                .FirstOrDefaultAsync(e =>
-                    e.EmployeeId == employee.Id &&
-                    (e.IdempotencyKey == idempotencyKey || e.ClientEventId == clientEventId),
-                    innerCt);
+                // 1. Idempotency check: prevent duplicate events and duplicate AuditLogs on network retries.
+                var existingEvent = await _db.AttendanceEvents
+                    .Include(e => e.AttendanceRecord)
+                    .FirstOrDefaultAsync(e =>
+                        e.EmployeeId == employee.Id &&
+                        (e.IdempotencyKey == idempotencyKey || e.ClientEventId == clientEventId),
+                        innerCt);
 
-            if (existingEvent is not null)
-            {
-                if (existingEvent.EventType != eventType)
+                if (existingEvent is not null)
                 {
-                    return Result.Failure<AttendancePunchResponse>(
-                        new Error(
-                            "attendance.idempotency_conflict",
-                            "شناسه یکتای عملیات قبلاً برای نوع تردد دیگری استفاده شده است.",
-                            ErrorType.Conflict));
+                    if (existingEvent.EventType != eventType)
+                    {
+                        return Result.Failure<PunchTransactionOutcome>(
+                            new Error(
+                                "attendance.idempotency_conflict",
+                                "شناسه یکتای عملیات قبلاً برای نوع تردد دیگری استفاده شده است.",
+                                ErrorType.Conflict));
+                    }
+
+                    return Result.Success(new PunchTransactionOutcome(
+                        BuildPunchResponse(employee, existingEvent.AttendanceRecord, existingEvent, isDuplicateReplay: true),
+                        null));
                 }
 
-                return Result.Success(BuildPunchResponse(employee, existingEvent.AttendanceRecord, existingEvent, isDuplicateReplay: true));
-            }
+                // 2. Optional authorized attendance device lookup.
+                var deviceResult = await ResolveAuthorizedDeviceAsync(request.DeviceCode, now, innerCt);
+                if (deviceResult.IsFailure)
+                {
+                    return Result.Failure<PunchTransactionOutcome>(deviceResult.Error);
+                }
 
-            // 2. Optional authorized attendance device lookup.
-            var deviceResult = await ResolveAuthorizedDeviceAsync(request.DeviceCode, now, innerCt);
-            if (deviceResult.IsFailure)
-            {
-                return Result.Failure<AttendancePunchResponse>(deviceResult.Error);
-            }
-
-            var device = deviceResult.Value;
+                var device = deviceResult.Value;
 
             // 3. Enforce duplicate-punch cooldown for rapid double-tap protection with different keys.
             if (_options.DuplicatePunchCooldownSeconds > 0)
@@ -164,7 +163,7 @@ public sealed class AttendanceService
 
                 if (hasRecentSameType)
                 {
-                    return Result.Failure<AttendancePunchResponse>(
+                    return Result.Failure<PunchTransactionOutcome>(
                         new Error(
                             "attendance.duplicate_punch_cooldown",
                             "تردد تکراری در بازه زمانی بسیار کوتاه مجاز نیست.",
@@ -187,15 +186,16 @@ public sealed class AttendanceService
                 {
                     if (IsRecordOverdueForIncomplete(openRecord, now, todayIran))
                     {
-                        // Flag stale previous open check-in as Incomplete and flush BEFORE inserting the new Open record
-                        // so PostgreSQL partial unique index UX_attendance_records_single_open_per_employee stays satisfied.
+                        // Flag stale previous open check-in as Incomplete and stage its AuditLog inside the SAME transaction
+                        // BEFORE inserting the new Open record so UX_attendance_records_single_open_per_employee stays satisfied.
+                        // If Step 2 or its AuditLog fails, both Step 1 and Step 2 roll back atomically.
                         FlagRecordAsIncomplete(openRecord, now);
+                        _audit.StageInCurrentTransaction(BuildIncompleteFlagAudit(employee, openRecord, now));
                         await _db.SaveChangesAsync(innerCt);
-                        incompleteFlagAudit = BuildIncompleteFlagAudit(employee, openRecord, now);
                     }
                     else
                     {
-                        return Result.Failure<AttendancePunchResponse>(
+                        return Result.Failure<PunchTransactionOutcome>(
                             new Error(
                                 "attendance.duplicate_checkin",
                                 "ورود باز برای شما ثبت شده است و پیش از ثبت ورود جدید باید خروج ثبت شود.",
@@ -246,7 +246,7 @@ public sealed class AttendanceService
                         (r.Status == AttendanceRecordStatus.Completed || r.Status == AttendanceRecordStatus.Corrected),
                         innerCt);
 
-                    return Result.Failure<AttendancePunchResponse>(
+                    return Result.Failure<PunchTransactionOutcome>(
                         new Error(
                             hasCompletedToday ? "attendance.duplicate_checkout" : "attendance.no_open_checkin",
                             hasCompletedToday
@@ -257,21 +257,23 @@ public sealed class AttendanceService
 
                 if (IsRecordOverdueForIncomplete(openRecord, now, todayIran))
                 {
-                    // Do not silently auto-close a stale multi-day record; flag as Incomplete for manager review.
+                    // Do not silently auto-close a stale multi-day record; flag as Incomplete atomically with its AuditLog,
+                    // commit the flag + audit together, and return 409 Conflict to the caller.
                     FlagRecordAsIncomplete(openRecord, now);
+                    _audit.StageInCurrentTransaction(BuildIncompleteFlagAudit(employee, openRecord, now));
                     await _db.SaveChangesAsync(innerCt);
 
-                    incompleteFlagAudit = BuildIncompleteFlagAudit(employee, openRecord, now);
-                    return Result.Failure<AttendancePunchResponse>(
+                    return Result.Success(new PunchTransactionOutcome(
+                        null,
                         new Error(
                             "attendance.open_record_incomplete",
                             "به دلیل گذشت بیش از حد مجاز از زمان ورود، تردد قبلی به عنوان تردد ناقص علامت‌گذاری شد و نیازمند بررسی مدیر کل است.",
-                            ErrorType.Conflict));
+                            ErrorType.Conflict)));
                 }
 
                 if (openRecord.CheckInUtc.HasValue && now <= openRecord.CheckInUtc.Value)
                 {
-                    return Result.Failure<AttendancePunchResponse>(
+                    return Result.Failure<PunchTransactionOutcome>(
                         new Error(
                             "attendance.checkout_before_checkin",
                             "زمان خروج نمی‌تواند پیش از زمان ورود باشد.",
@@ -302,9 +304,7 @@ public sealed class AttendanceService
                 _db.AttendanceEvents.Add(punchEvent);
             }
 
-            await _db.SaveChangesAsync(innerCt);
-
-            auditToWrite = new AuditEntryInput(
+            _audit.StageInCurrentTransaction(new AuditEntryInput(
                 ActionType: eventType == AttendanceEventType.CheckIn ? "ATTENDANCE_CHECK_IN" : "ATTENDANCE_CHECK_OUT",
                 EntityName: nameof(AttendanceRecord),
                 RecordId: targetRecord.Id.ToString(),
@@ -328,9 +328,13 @@ public sealed class AttendanceService
                     ShiftLinkStatus = targetRecord.ShiftLinkStatus.ToString(),
                     RequestId = _currentUser.RequestId
                 },
-                StatusCode: eventType == AttendanceEventType.CheckIn ? 201 : 200);
+                StatusCode: eventType == AttendanceEventType.CheckIn ? 201 : 200));
 
-            return Result.Success(BuildPunchResponse(employee, targetRecord, punchEvent, isDuplicateReplay: false));
+            await _db.SaveChangesAsync(innerCt);
+
+            return Result.Success(new PunchTransactionOutcome(
+                BuildPunchResponse(employee, targetRecord, punchEvent, isDuplicateReplay: false),
+                null));
             }, ct);
         }
         catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
@@ -365,17 +369,17 @@ public sealed class AttendanceService
                     ErrorType.Conflict));
         }
 
-        if (incompleteFlagAudit is not null)
+        if (txResult.IsFailure)
         {
-            await _audit.WriteAsync(incompleteFlagAudit, ct);
+            return Result.Failure<AttendancePunchResponse>(txResult.Error);
         }
 
-        if (txResult.IsSuccess && auditToWrite is not null)
+        if (txResult.Value!.CommittedConflictError is not null)
         {
-            await _audit.WriteAsync(auditToWrite, ct);
+            return Result.Failure<AttendancePunchResponse>(txResult.Value.CommittedConflictError);
         }
 
-        return txResult;
+        return Result.Success(txResult.Value.Response!);
     }
 
     public async Task<Result<OfflineAttendanceSyncResponse>> SyncOfflineEventsAsync(
@@ -434,7 +438,6 @@ public sealed class AttendanceService
             .ToList();
 
         var results = new List<OfflineAttendanceSyncItemResult>(orderedItems.Count);
-        var incompleteFlagAudits = new List<AuditEntryInput>();
         var syncedCount = 0;
         var duplicateCount = 0;
         var rejectedCount = 0;
@@ -445,7 +448,6 @@ public sealed class AttendanceService
             txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
                 results.Clear();
-                incompleteFlagAudits.Clear();
                 syncedCount = 0;
                 duplicateCount = 0;
                 rejectedCount = 0;
@@ -609,8 +611,8 @@ public sealed class AttendanceService
                                 if (IsRecordOverdueForIncomplete(openRecord, claimedUtc, claimedDateIran))
                                 {
                                     FlagRecordAsIncomplete(openRecord, now);
+                                    _audit.StageInCurrentTransaction(BuildIncompleteFlagAudit(employee, openRecord, now));
                                     await _db.SaveChangesAsync(innerCt);
-                                    incompleteFlagAudits.Add(BuildIncompleteFlagAudit(employee, openRecord, now));
                                 }
                                 else
                                 {
@@ -667,8 +669,8 @@ public sealed class AttendanceService
                             {
                                 // Do not silently auto-close a stale overdue open record during offline checkout.
                                 FlagRecordAsIncomplete(openRecord, now);
+                                _audit.StageInCurrentTransaction(BuildIncompleteFlagAudit(employee, openRecord, now));
                                 await _db.SaveChangesAsync(innerCt);
-                                incompleteFlagAudits.Add(BuildIncompleteFlagAudit(employee, openRecord, now));
                                 rejectionReason = "به دلیل گذشت بیش از حد مجاز از زمان ورود، تردد قبلی به عنوان تردد ناقص علامت‌گذاری شد و نیازمند بررسی مدیر کل است.";
                             }
                             else
@@ -754,6 +756,31 @@ public sealed class AttendanceService
                         RejectionReason: rejectionReason));
                 }
 
+                // Emit ATTENDANCE_OFFLINE_SYNC_PROCESSED atomically inside the same transaction ONLY when
+                // at least one new event was processed (synced or rejected); pure idempotent replays must not duplicate AuditLogs.
+                if (syncedCount > 0 || rejectedCount > 0)
+                {
+                    _audit.StageInCurrentTransaction(new AuditEntryInput(
+                        ActionType: "ATTENDANCE_OFFLINE_SYNC_PROCESSED",
+                        EntityName: nameof(AttendanceSyncRecord),
+                        RecordId: employee.Id.ToString(),
+                        NewValues: new
+                        {
+                            EmployeeId = employee.Id,
+                            employee.PersonnelCode,
+                            TotalReceived = orderedItems.Count,
+                            SyncedCount = syncedCount,
+                            DuplicateIgnoredCount = duplicateCount,
+                            RejectedCount = rejectedCount,
+                            ServerProcessedAtUtc = now,
+                            NetworkZone = network.Zone.ToString(),
+                            ClientIp = network.ResolvedClientIp?.ToString(),
+                            RequestId = _currentUser.RequestId
+                        },
+                        StatusCode: 200));
+                }
+
+                await _db.SaveChangesAsync(innerCt);
                 return Result.Success();
             }, ct);
         }
@@ -770,30 +797,6 @@ public sealed class AttendanceService
         {
             return Result.Failure<OfflineAttendanceSyncResponse>(txResult.Error);
         }
-
-        foreach (var incompleteAudit in incompleteFlagAudits)
-        {
-            await _audit.WriteAsync(incompleteAudit, ct);
-        }
-
-        await _audit.WriteAsync(new AuditEntryInput(
-            ActionType: "ATTENDANCE_OFFLINE_SYNC_PROCESSED",
-            EntityName: nameof(AttendanceSyncRecord),
-            RecordId: employee.Id.ToString(),
-            NewValues: new
-            {
-                EmployeeId = employee.Id,
-                employee.PersonnelCode,
-                TotalReceived = orderedItems.Count,
-                SyncedCount = syncedCount,
-                DuplicateIgnoredCount = duplicateCount,
-                RejectedCount = rejectedCount,
-                ServerProcessedAtUtc = now,
-                NetworkZone = network.Zone.ToString(),
-                ClientIp = network.ResolvedClientIp?.ToString(),
-                RequestId = _currentUser.RequestId
-            },
-            StatusCode: 200), ct);
 
         return Result.Success(new OfflineAttendanceSyncResponse(
             TotalReceived: orderedItems.Count,
@@ -901,7 +904,6 @@ public sealed class AttendanceService
         var todayIran = IranTimeZoneHelper.GetIranDate(now);
         var thresholdCutoff = now.AddHours(-_options.IncompleteThresholdHours);
         var flaggedIds = new List<Guid>();
-        var auditsToWrite = new List<AuditEntryInput>();
 
         Result txResult;
         try
@@ -909,11 +911,35 @@ public sealed class AttendanceService
             txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
                 flaggedIds.Clear();
-                auditsToWrite.Clear();
+
+                // Acquire per-employee transaction locks in deterministic order so concurrent managers calling
+                // POST /incomplete/detect never race, deadlock, or produce duplicate ATTENDANCE_INCOMPLETE_FLAGGED audits.
+                var candidateEmployeeIds = await _db.AttendanceRecords
+                    .AsNoTracking()
+                    .Where(r =>
+                        r.Status == AttendanceRecordStatus.Open &&
+                        r.CheckOutUtc == null &&
+                        ((r.CheckInUtc.HasValue && r.CheckInUtc.Value <= thresholdCutoff) ||
+                         (!r.CheckInUtc.HasValue && r.AttendanceDateIran < todayIran)))
+                    .Select(r => r.EmployeeId)
+                    .Distinct()
+                    .OrderBy(id => id)
+                    .ToListAsync(innerCt);
+
+                if (candidateEmployeeIds.Count == 0)
+                {
+                    return Result.Success();
+                }
+
+                foreach (var empId in candidateEmployeeIds)
+                {
+                    await _db.AcquireEmployeeAttendanceLockAsync(empId, innerCt);
+                }
 
                 var overdueRecords = await _db.AttendanceRecords
                     .Include(r => r.Employee)
                     .Where(r =>
+                        candidateEmployeeIds.Contains(r.EmployeeId) &&
                         r.Status == AttendanceRecordStatus.Open &&
                         r.CheckOutUtc == null &&
                         ((r.CheckInUtc.HasValue && r.CheckInUtc.Value <= thresholdCutoff) ||
@@ -929,7 +955,7 @@ public sealed class AttendanceService
                 {
                     FlagRecordAsIncomplete(record, now);
                     flaggedIds.Add(record.Id);
-                    auditsToWrite.Add(BuildIncompleteFlagAudit(record.Employee, record, now));
+                    _audit.StageInCurrentTransaction(BuildIncompleteFlagAudit(record.Employee, record, now));
                 }
 
                 await _db.SaveChangesAsync(innerCt);
@@ -948,11 +974,6 @@ public sealed class AttendanceService
         if (txResult.IsFailure)
         {
             return Result.Failure<IncompleteAttendanceDetectionResponse>(txResult.Error);
-        }
-
-        foreach (var audit in auditsToWrite)
-        {
-            await _audit.WriteAsync(audit, ct);
         }
 
         return Result.Success(new IncompleteAttendanceDetectionResponse(
@@ -1000,14 +1021,14 @@ public sealed class AttendanceService
         }
 
         var employee = employeeResult.Value!;
-        AuditEntryInput? auditToWrite = null;
+        AuditEntryInput? securityDenialAudit = null;
 
         Result<AttendanceCorrectionRequestDto> txResult;
         try
         {
             txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                auditToWrite = null;
+                securityDenialAudit = null;
                 await _db.AcquireEmployeeAttendanceLockAsync(employee.Id, innerCt);
 
                 var record = await _db.AttendanceRecords
@@ -1023,7 +1044,7 @@ public sealed class AttendanceService
                 // Strict employee isolation: an employee can ONLY request correction on their OWN attendance record.
                 if (record.EmployeeId != employee.Id)
                 {
-                    auditToWrite = new AuditEntryInput(
+                    securityDenialAudit = new AuditEntryInput(
                         ActionType: "ATTENDANCE_CORRECTION_FORBIDDEN_OTHER_EMPLOYEE",
                         EntityName: nameof(AttendanceCorrectionRequest),
                         RecordId: record.Id.ToString(),
@@ -1083,9 +1104,8 @@ public sealed class AttendanceService
                 };
 
                 _db.AttendanceCorrectionRequests.Add(correction);
-                await _db.SaveChangesAsync(innerCt);
 
-                auditToWrite = new AuditEntryInput(
+                _audit.StageInCurrentTransaction(new AuditEntryInput(
                     ActionType: "ATTENDANCE_CORRECTION_REQUESTED",
                     EntityName: nameof(AttendanceCorrectionRequest),
                     RecordId: correction.Id.ToString(),
@@ -1107,7 +1127,9 @@ public sealed class AttendanceService
                         RequestId = _currentUser.RequestId
                     },
                     Reason: correction.Reason,
-                    StatusCode: 201);
+                    StatusCode: 201));
+
+                await _db.SaveChangesAsync(innerCt);
 
                 correction.AttendanceRecord = record;
                 correction.Employee = employee;
@@ -1125,9 +1147,9 @@ public sealed class AttendanceService
                 new Error("attendance.concurrency_conflict", "ثبت درخواست اصلاح به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً تلاش کنید.", ErrorType.Conflict));
         }
 
-        if (auditToWrite is not null)
+        if (securityDenialAudit is not null)
         {
-            await _audit.WriteAsync(auditToWrite, ct);
+            await _audit.WriteAsync(securityDenialAudit, ct);
         }
 
         return txResult;
@@ -1218,14 +1240,12 @@ public sealed class AttendanceService
 
         var network = _currentUser.NetworkEvaluation;
         var comment = request.Comment.Trim();
-        AuditEntryInput? auditToWrite = null;
 
         Result<AttendanceCorrectionRequestDto> txResult;
         try
         {
             txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                auditToWrite = null;
 
                 var employeeId = await _db.AttendanceCorrectionRequests
                     .AsNoTracking()
@@ -1339,9 +1359,8 @@ public sealed class AttendanceService
                 };
 
                 _db.AttendanceReviews.Add(review);
-                await _db.SaveChangesAsync(innerCt);
 
-                auditToWrite = new AuditEntryInput(
+                _audit.StageInCurrentTransaction(new AuditEntryInput(
                     ActionType: request.Approve ? "ATTENDANCE_CORRECTION_APPROVED" : "ATTENDANCE_CORRECTION_REJECTED",
                     EntityName: nameof(AttendanceRecord),
                     RecordId: record.Id.ToString(),
@@ -1367,7 +1386,9 @@ public sealed class AttendanceService
                     },
                     Reason: $"درخواست: {correction.Reason} | نظر مدیر: {comment}",
                     IsSecurityEvent: true,
-                    StatusCode: 200);
+                    StatusCode: 200));
+
+                await _db.SaveChangesAsync(innerCt);
 
                 return Result.Success(MapCorrectionDto(correction));
             }, ct);
@@ -1381,11 +1402,6 @@ public sealed class AttendanceService
         {
             return Result.Failure<AttendanceCorrectionRequestDto>(
                 new Error("attendance.concurrency_conflict", "بررسی درخواست اصلاح به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً مجدداً بررسی کنید.", ErrorType.Conflict));
-        }
-
-        if (txResult.IsSuccess && auditToWrite is not null)
-        {
-            await _audit.WriteAsync(auditToWrite, ct);
         }
 
         return txResult;
@@ -1404,14 +1420,12 @@ public sealed class AttendanceService
 
         var network = _currentUser.NetworkEvaluation;
         var comment = request.Comment.Trim();
-        AuditEntryInput? auditToWrite = null;
 
         Result<Guid> txResult;
         try
         {
             txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                auditToWrite = null;
 
                 var employeeId = await _db.AttendanceRecords
                     .AsNoTracking()
@@ -1521,9 +1535,8 @@ public sealed class AttendanceService
                 };
 
                 _db.AttendanceReviews.Add(review);
-                await _db.SaveChangesAsync(innerCt);
 
-                auditToWrite = new AuditEntryInput(
+                _audit.StageInCurrentTransaction(new AuditEntryInput(
                     ActionType: "ATTENDANCE_INCOMPLETE_RESOLVED",
                     EntityName: nameof(AttendanceRecord),
                     RecordId: record.Id.ToString(),
@@ -1545,7 +1558,9 @@ public sealed class AttendanceService
                     },
                     Reason: comment,
                     IsSecurityEvent: true,
-                    StatusCode: 200);
+                    StatusCode: 200));
+
+                await _db.SaveChangesAsync(innerCt);
 
                 return Result.Success(record.Id);
             }, ct);
@@ -1564,11 +1579,6 @@ public sealed class AttendanceService
         if (txResult.IsFailure)
         {
             return Result.Failure<AttendanceRecordDetailDto>(txResult.Error);
-        }
-
-        if (auditToWrite is not null)
-        {
-            await _audit.WriteAsync(auditToWrite, ct);
         }
 
         var reloaded = await QueryRecordDetails().FirstAsync(r => r.Id == txResult.Value, ct);
@@ -1686,14 +1696,11 @@ public sealed class AttendanceService
             ? $"temp-{Guid.CreateVersion7():N}"
             : request.IdempotencyKey.Trim();
 
-        AuditEntryInput? auditToWrite = null;
-
         Result<Guid> txResult;
         try
         {
             txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                auditToWrite = null;
                 await _db.AcquireEmployeeAttendanceLockAsync(targetEmployee.Id, innerCt);
 
                 var now = _clock.UtcNow;
@@ -1769,9 +1776,7 @@ public sealed class AttendanceService
                     _db.AttendanceEvents.Add(checkOutEvent);
                 }
 
-                await _db.SaveChangesAsync(innerCt);
-
-                auditToWrite = new AuditEntryInput(
+                _audit.StageInCurrentTransaction(new AuditEntryInput(
                     ActionType: "ATTENDANCE_TEMPORARY_REGISTERED",
                     EntityName: nameof(AttendanceRecord),
                     RecordId: record.Id.ToString(),
@@ -1795,7 +1800,9 @@ public sealed class AttendanceService
                     },
                     Reason: reason,
                     IsSecurityEvent: true,
-                    StatusCode: 201);
+                    StatusCode: 201));
+
+                await _db.SaveChangesAsync(innerCt);
 
                 return Result.Success(record.Id);
             }, ct);
@@ -1829,11 +1836,6 @@ public sealed class AttendanceService
             return Result.Failure<AttendanceRecordDetailDto>(txResult.Error);
         }
 
-        if (auditToWrite is not null)
-        {
-            await _audit.WriteAsync(auditToWrite, ct);
-        }
-
         var reloaded = await QueryRecordDetails().FirstAsync(r => r.Id == txResult.Value, ct);
         return Result.Success(MapDetail(reloaded));
     }
@@ -1851,14 +1853,12 @@ public sealed class AttendanceService
 
         var network = _currentUser.NetworkEvaluation;
         var comment = request.Comment.Trim();
-        AuditEntryInput? auditToWrite = null;
 
         Result<Guid> txResult;
         try
         {
             txResult = await _db.ExecuteInTransactionAsync(async innerCt =>
             {
-                auditToWrite = null;
 
                 var employeeId = await _db.AttendanceRecords
                     .AsNoTracking()
@@ -1953,9 +1953,8 @@ public sealed class AttendanceService
                 };
 
                 _db.AttendanceReviews.Add(review);
-                await _db.SaveChangesAsync(innerCt);
 
-                auditToWrite = new AuditEntryInput(
+                _audit.StageInCurrentTransaction(new AuditEntryInput(
                     ActionType: request.Approve ? "ATTENDANCE_TEMPORARY_APPROVED" : "ATTENDANCE_TEMPORARY_REJECTED",
                     EntityName: nameof(AttendanceRecord),
                     RecordId: record.Id.ToString(),
@@ -1976,7 +1975,9 @@ public sealed class AttendanceService
                     },
                     Reason: comment,
                     IsSecurityEvent: true,
-                    StatusCode: 200);
+                    StatusCode: 200));
+
+                await _db.SaveChangesAsync(innerCt);
 
                 return Result.Success(record.Id);
             }, ct);
@@ -2000,11 +2001,6 @@ public sealed class AttendanceService
             return Result.Failure<AttendanceRecordDetailDto>(txResult.Error);
         }
 
-        if (auditToWrite is not null)
-        {
-            await _audit.WriteAsync(auditToWrite, ct);
-        }
-
         var reloaded = await QueryRecordDetails().FirstAsync(r => r.Id == txResult.Value, ct);
         return Result.Success(MapDetail(reloaded));
     }
@@ -2024,59 +2020,72 @@ public sealed class AttendanceService
         CancellationToken ct = default)
     {
         var code = request.DeviceCode.Trim().ToUpperInvariant();
-        if (await _db.AttendanceDevices.AnyAsync(d => d.DeviceCode == code, ct))
+
+        try
+        {
+            return await _db.ExecuteInTransactionAsync(async innerCt =>
+            {
+                if (await _db.AttendanceDevices.AnyAsync(d => d.DeviceCode == code, innerCt))
+                {
+                    return Result.Failure<AttendanceDeviceDto>(
+                        new Error("attendance.device_code_exists", $"دستگاه حضور و غیاب با کد '{code}' قبلاً ثبت شده است.", ErrorType.Conflict));
+                }
+
+                if (request.LinkedUserDeviceId.HasValue &&
+                    !await _db.Devices.AnyAsync(d => d.Id == request.LinkedUserDeviceId.Value, innerCt))
+                {
+                    return Result.Failure<AttendanceDeviceDto>(
+                        new Error("device.not_found", "دستگاه کاربری ارجاع‌شده یافت نشد.", ErrorType.NotFound));
+                }
+
+                var now = _clock.UtcNow;
+                var device = new AttendanceDevice
+                {
+                    LinkedUserDeviceId = request.LinkedUserDeviceId,
+                    DeviceCode = code,
+                    Name = request.Name.Trim(),
+                    Kind = request.Kind,
+                    Platform = request.Platform,
+                    LocationLabel = request.LocationLabel?.Trim(),
+                    SupportsFaceRecognition = request.SupportsFaceRecognition,
+                    SupportsLivenessCheck = request.SupportsLivenessCheck,
+                    SupportsFingerprint = request.SupportsFingerprint,
+                    BiometricProviderName = string.IsNullOrWhiteSpace(request.BiometricProviderName) ? null : request.BiometricProviderName.Trim(),
+                    IsAuthorized = true,
+                    IsRevoked = false,
+                    CreatedAtUtc = now
+                };
+
+                _db.AttendanceDevices.Add(device);
+
+                _audit.StageInCurrentTransaction(new AuditEntryInput(
+                    ActionType: "ATTENDANCE_DEVICE_REGISTERED",
+                    EntityName: nameof(AttendanceDevice),
+                    RecordId: device.Id.ToString(),
+                    NewValues: new
+                    {
+                        device.Id,
+                        device.DeviceCode,
+                        device.Name,
+                        Kind = device.Kind.ToString(),
+                        device.SupportsFaceRecognition,
+                        device.SupportsLivenessCheck,
+                        device.SupportsFingerprint,
+                        device.BiometricProviderName
+                    },
+                    IsSecurityEvent: true,
+                    StatusCode: 201));
+
+                await _db.SaveChangesAsync(innerCt);
+
+                return Result.Success(MapDeviceDto(device));
+            }, ct);
+        }
+        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
         {
             return Result.Failure<AttendanceDeviceDto>(
                 new Error("attendance.device_code_exists", $"دستگاه حضور و غیاب با کد '{code}' قبلاً ثبت شده است.", ErrorType.Conflict));
         }
-
-        if (request.LinkedUserDeviceId.HasValue &&
-            !await _db.Devices.AnyAsync(d => d.Id == request.LinkedUserDeviceId.Value, ct))
-        {
-            return Result.Failure<AttendanceDeviceDto>(
-                new Error("device.not_found", "دستگاه کاربری ارجاع‌شده یافت نشد.", ErrorType.NotFound));
-        }
-
-        var now = _clock.UtcNow;
-        var device = new AttendanceDevice
-        {
-            LinkedUserDeviceId = request.LinkedUserDeviceId,
-            DeviceCode = code,
-            Name = request.Name.Trim(),
-            Kind = request.Kind,
-            Platform = request.Platform,
-            LocationLabel = request.LocationLabel?.Trim(),
-            SupportsFaceRecognition = request.SupportsFaceRecognition,
-            SupportsLivenessCheck = request.SupportsLivenessCheck,
-            SupportsFingerprint = request.SupportsFingerprint,
-            BiometricProviderName = string.IsNullOrWhiteSpace(request.BiometricProviderName) ? null : request.BiometricProviderName.Trim(),
-            IsAuthorized = true,
-            IsRevoked = false,
-            CreatedAtUtc = now
-        };
-
-        _db.AttendanceDevices.Add(device);
-        await _db.SaveChangesAsync(ct);
-
-        await _audit.WriteAsync(new AuditEntryInput(
-            ActionType: "ATTENDANCE_DEVICE_REGISTERED",
-            EntityName: nameof(AttendanceDevice),
-            RecordId: device.Id.ToString(),
-            NewValues: new
-            {
-                device.Id,
-                device.DeviceCode,
-                device.Name,
-                Kind = device.Kind.ToString(),
-                device.SupportsFaceRecognition,
-                device.SupportsLivenessCheck,
-                device.SupportsFingerprint,
-                device.BiometricProviderName
-            },
-            IsSecurityEvent: true,
-            StatusCode: 201), ct);
-
-        return Result.Success(MapDeviceDto(device));
     }
 
     public async Task<Result<AttendanceDeviceDto>> RevokeDeviceAsync(
@@ -2084,39 +2093,50 @@ public sealed class AttendanceService
         RevokeAttendanceDeviceRequest request,
         CancellationToken ct = default)
     {
-        var device = await _db.AttendanceDevices.FirstOrDefaultAsync(d => d.Id == deviceId, ct);
-        if (device is null)
+        try
+        {
+            return await _db.ExecuteInTransactionAsync(async innerCt =>
+            {
+                var device = await _db.AttendanceDevices.FirstOrDefaultAsync(d => d.Id == deviceId, innerCt);
+                if (device is null)
+                {
+                    return Result.Failure<AttendanceDeviceDto>(
+                        new Error("attendance.device_not_found", "دستگاه حضور و غیاب یافت نشد.", ErrorType.NotFound));
+                }
+
+                if (device.IsRevoked)
+                {
+                    return Result.Failure<AttendanceDeviceDto>(
+                        new Error("attendance.device_already_revoked", "این دستگاه قبلاً ابطال شده است.", ErrorType.Conflict));
+                }
+
+                var now = _clock.UtcNow;
+                device.IsAuthorized = false;
+                device.IsRevoked = true;
+                device.RevokedAtUtc = now;
+                device.RevocationReason = request.Reason.Trim();
+                device.UpdatedAtUtc = now;
+
+                _audit.StageInCurrentTransaction(new AuditEntryInput(
+                    ActionType: "ATTENDANCE_DEVICE_REVOKED",
+                    EntityName: nameof(AttendanceDevice),
+                    RecordId: device.Id.ToString(),
+                    OldValues: new { IsAuthorized = true, IsRevoked = false },
+                    NewValues: new { IsAuthorized = false, IsRevoked = true, device.RevokedAtUtc },
+                    Reason: device.RevocationReason,
+                    IsSecurityEvent: true,
+                    StatusCode: 200));
+
+                await _db.SaveChangesAsync(innerCt);
+
+                return Result.Success(MapDeviceDto(device));
+            }, ct);
+        }
+        catch (DbUpdateConcurrencyException)
         {
             return Result.Failure<AttendanceDeviceDto>(
-                new Error("attendance.device_not_found", "دستگاه حضور و غیاب یافت نشد.", ErrorType.NotFound));
+                new Error("attendance.device_already_revoked", "ابطال دستگاه به‌دلیل تداخل هم‌زمان انجام نشد؛ لطفاً وضعیت دستگاه را مجدداً بررسی کنید.", ErrorType.Conflict));
         }
-
-        if (device.IsRevoked)
-        {
-            return Result.Failure<AttendanceDeviceDto>(
-                new Error("attendance.device_already_revoked", "این دستگاه قبلاً ابطال شده است.", ErrorType.Conflict));
-        }
-
-        var now = _clock.UtcNow;
-        device.IsAuthorized = false;
-        device.IsRevoked = true;
-        device.RevokedAtUtc = now;
-        device.RevocationReason = request.Reason.Trim();
-        device.UpdatedAtUtc = now;
-
-        await _db.SaveChangesAsync(ct);
-
-        await _audit.WriteAsync(new AuditEntryInput(
-            ActionType: "ATTENDANCE_DEVICE_REVOKED",
-            EntityName: nameof(AttendanceDevice),
-            RecordId: device.Id.ToString(),
-            OldValues: new { IsAuthorized = true, IsRevoked = false },
-            NewValues: new { IsAuthorized = false, IsRevoked = true, device.RevokedAtUtc },
-            Reason: device.RevocationReason,
-            IsSecurityEvent: true,
-            StatusCode: 200), ct);
-
-        return Result.Success(MapDeviceDto(device));
     }
 
     private async Task<Result<PagedResult<AttendanceRecordSummaryDto>>> QueryRecordsInternalAsync(
@@ -2797,4 +2817,8 @@ public sealed class AttendanceService
 
         return false;
     }
+
+    private sealed record PunchTransactionOutcome(
+        AttendancePunchResponse? Response,
+        Error? CommittedConflictError);
 }
