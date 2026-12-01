@@ -1211,6 +1211,690 @@ public sealed class AttendanceTests : IAsyncLifetime
         Assert.Equal(1, await db.AttendanceRecords.AsNoTracking().CountAsync(r => r.EmployeeId == emp.User.EmployeeId));
     }
 
+    [Fact]
+    public async Task AtomicAudit_SuccessPaths_ShouldCommitOperationAndAuditAtomicallyAcrossAllSensitiveAttendanceFlows()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.audit.ok", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.30");
+
+        var dept = await CreateDepartmentAsync(gmClient, "AUD-OK-D1", "واحد تایید اتمیک");
+        var emp = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.audit.ok", "09123010001", SystemRoles.Employee, dept.Id);
+        var sup = await InviteRegisterAndLoginAsync(gmClient, anonClient, "sup.audit.ok", "09123010002", SystemRoles.Supervisor, dept.Id);
+
+        var empClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.151");
+        var supClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.152");
+
+        // 1. Check-In & Check-Out
+        var checkInResp = await empClient.PostAsJsonAsync("/api/v1/attendance/check-in",
+            new AttendancePunchRequest("atomic-ok-in-0001", "atomic-ok-evt-in-1"));
+        Assert.Equal(HttpStatusCode.Created, checkInResp.StatusCode);
+        var checkIn = (await checkInResp.Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+
+        _factory.Clock.Advance(TimeSpan.FromHours(6));
+        var checkOutResp = await empClient.PostAsJsonAsync("/api/v1/attendance/check-out",
+            new AttendancePunchRequest("atomic-ok-out-0001", "atomic-ok-evt-out-1"));
+        Assert.Equal(HttpStatusCode.OK, checkOutResp.StatusCode);
+
+        // 2. Correction Request & Review
+        var corrCreateResp = await empClient.PostAsJsonAsync("/api/v1/attendance/corrections",
+            new CreateAttendanceCorrectionRequest(checkIn.AttendanceRecordId, checkIn.ServerRecordedAtUtc.AddMinutes(-10), null, "اصلاح ساعت ورود با تایید اتمیک"));
+        Assert.Equal(HttpStatusCode.Created, corrCreateResp.StatusCode);
+        var corr = (await corrCreateResp.Content.ReadFromJsonAsync<AttendanceCorrectionRequestDto>())!;
+
+        var corrReviewResp = await gmClient.PostAsJsonAsync($"/api/v1/attendance/corrections/{corr.Id}/review",
+            new AttendanceDecisionRequest(true, "تأیید اصلاح تردد در آزمون اتمیک"));
+        Assert.Equal(HttpStatusCode.OK, corrReviewResp.StatusCode);
+
+        // 3. Offline Sync
+        _factory.Clock.Advance(TimeSpan.FromHours(4));
+        var syncNow = _factory.Clock.UtcNow;
+        var syncResp = await empClient.PostAsJsonAsync("/api/v1/attendance/offline-sync", new OfflineAttendanceSyncRequest(
+        [
+            new OfflineAttendanceEventItem("atomic-ok-off-in-1", "atomic-ok-off-idem-in-1", AttendanceEventType.CheckIn, syncNow.AddHours(-2)),
+            new OfflineAttendanceEventItem("atomic-ok-off-out-1", "atomic-ok-off-idem-out-1", AttendanceEventType.CheckOut, syncNow.AddHours(-1))
+        ]));
+        Assert.Equal(HttpStatusCode.OK, syncResp.StatusCode);
+
+        // 4. Temporary Attendance Register & Review
+        var tempRegResp = await supClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(
+                emp.User.EmployeeId!.Value,
+                _factory.Clock.UtcNow.AddDays(-2).AddHours(-4),
+                _factory.Clock.UtcNow.AddDays(-2).AddHours(-1),
+                "ثبت تردد موقت در آزمون اتمیک",
+                "atomic-ok-temp-idem-1"));
+        Assert.Equal(HttpStatusCode.Created, tempRegResp.StatusCode);
+        var tempRecord = (await tempRegResp.Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+
+        var tempReviewResp = await gmClient.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempRecord.Id}/review",
+            new AttendanceDecisionRequest(true, "تأیید تردد موقت در آزمون اتمیک"));
+        Assert.Equal(HttpStatusCode.OK, tempReviewResp.StatusCode);
+
+        // 5. Incomplete Attendance Detect & Resolve
+        _factory.Clock.Advance(TimeSpan.FromHours(2));
+        var incPunch = (await (await empClient.PostAsJsonAsync("/api/v1/attendance/check-in",
+            new AttendancePunchRequest("atomic-ok-inc-in-1", "atomic-ok-inc-evt-1"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        _factory.Clock.Advance(TimeSpan.FromHours(20));
+
+        var detectResp = await gmClient.PostAsync("/api/v1/attendance/incomplete/detect", null);
+        Assert.Equal(HttpStatusCode.OK, detectResp.StatusCode);
+        var detected = (await detectResp.Content.ReadFromJsonAsync<IncompleteAttendanceDetectionResponse>())!;
+        Assert.Contains(incPunch.AttendanceRecordId, detected.FlaggedRecordIds);
+
+        var resolveResp = await gmClient.PostAsJsonAsync($"/api/v1/attendance/{incPunch.AttendanceRecordId}/resolve-incomplete",
+            new ResolveIncompleteAttendanceRequest(incPunch.ServerRecordedAtUtc.AddHours(8), "تعیین تکلیف تردد ناقص در آزمون اتمیک"));
+        Assert.Equal(HttpStatusCode.OK, resolveResp.StatusCode);
+
+        // 6. Device Register & Revoke
+        var devCreateResp = await gmClient.PostAsJsonAsync("/api/v1/attendance/devices",
+            new RegisterAttendanceDeviceRequest("ATOMIC-OK-DEV-01", "ترمینال آزمون اتمیک", AttendanceDeviceKind.FactoryKioskTerminal));
+        Assert.Equal(HttpStatusCode.Created, devCreateResp.StatusCode);
+        var device = (await devCreateResp.Content.ReadFromJsonAsync<AttendanceDeviceDto>())!;
+
+        var devRevokeResp = await gmClient.PostAsJsonAsync($"/api/v1/attendance/devices/{device.Id}/revoke",
+            new RevokeAttendanceDeviceRequest("ابطال دستگاه پس از اتمام دوره آزمون"));
+        Assert.Equal(HttpStatusCode.OK, devRevokeResp.StatusCode);
+
+        // Verify ALL 11 sensitive AuditLog entries committed atomically with exact RecordIds
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CHECK_IN" && a.RecordId == checkIn.AttendanceRecordId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CHECK_OUT" && a.RecordId == checkIn.AttendanceRecordId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_OFFLINE_SYNC_PROCESSED" && a.RecordId == emp.User.EmployeeId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CORRECTION_REQUESTED" && a.RecordId == corr.Id.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CORRECTION_APPROVED" && a.RecordId == checkIn.AttendanceRecordId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_TEMPORARY_REGISTERED" && a.RecordId == tempRecord.Id.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_TEMPORARY_APPROVED" && a.RecordId == tempRecord.Id.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED" && a.RecordId == incPunch.AttendanceRecordId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_RESOLVED" && a.RecordId == incPunch.AttendanceRecordId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_DEVICE_REGISTERED" && a.RecordId == device.Id.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_DEVICE_REVOKED" && a.RecordId == device.Id.ToString()));
+    }
+
+    [Fact]
+    public async Task AtomicAudit_WhenAuditInsertFailsInPostgres_ShouldRollbackAllSensitiveAttendanceOperations()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.audit.rb", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.31");
+
+        var dept = await CreateDepartmentAsync(gmClient, "AUD-RB-D1", "واحد آزمون بازگشت تراکنش");
+        var emp1 = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.audit.rb1", "09123010011", SystemRoles.Employee, dept.Id);
+        var emp2 = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.audit.rb2", "09123010012", SystemRoles.Employee, dept.Id);
+        var sup = await InviteRegisterAndLoginAsync(gmClient, anonClient, "sup.audit.rb", "09123010013", SystemRoles.Supervisor, dept.Id);
+
+        var emp1Client = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp1.AccessToken), "192.168.50.153");
+        var emp2Client = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp2.AccessToken), "192.168.50.154");
+        var supClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.155");
+
+        // Prepare baseline committed entities BEFORE enabling the audit failure trigger:
+        // (a) An Open record for emp1 (to test Check-Out rollback, then later Incomplete Detect/Resolve rollback)
+        var openPunch = (await (await emp1Client.PostAsJsonAsync("/api/v1/attendance/check-in",
+            new AttendancePunchRequest("rb-base-in-0001", "rb-base-evt-in-1"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+
+        // (b) A Completed record + Pending Correction Request for emp2
+        var emp2In = (await (await emp2Client.PostAsJsonAsync("/api/v1/attendance/check-in",
+            new AttendancePunchRequest("rb-base-e2-in-1", "rb-base-e2-evt-1"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        _factory.Clock.Advance(TimeSpan.FromHours(5));
+        await emp2Client.PostAsJsonAsync("/api/v1/attendance/check-out",
+            new AttendancePunchRequest("rb-base-e2-out-1", "rb-base-e2-evt-2"));
+
+        var pendingCorr = (await (await emp2Client.PostAsJsonAsync("/api/v1/attendance/corrections",
+            new CreateAttendanceCorrectionRequest(emp2In.AttendanceRecordId, emp2In.ServerRecordedAtUtc.AddMinutes(-15), null, "درخواست اصلاح پایه برای تست بازگشت"))).Content.ReadFromJsonAsync<AttendanceCorrectionRequestDto>())!;
+
+        // (c) A Pending Temporary Attendance record for emp2
+        var pendingTemp = (await (await supClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(
+                emp2.User.EmployeeId!.Value,
+                _factory.Clock.UtcNow.AddDays(-1).AddHours(-4),
+                _factory.Clock.UtcNow.AddDays(-1).AddHours(-1),
+                "تردد موقت پایه برای تست بازگشت",
+                "rb-base-temp-0001"))).Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+
+        // (d) An active AttendanceDevice for revoke rollback testing
+        var existingDevice = (await (await gmClient.PostAsJsonAsync("/api/v1/attendance/devices",
+            new RegisterAttendanceDeviceRequest("RB-BASE-DEV-01", "دستگاه پایه آزمون بازگشت", AttendanceDeviceKind.FactoryKioskTerminal))).Content.ReadFromJsonAsync<AttendanceDeviceDto>())!;
+
+        // Advance clock past the 60-second punch cooldown so emp2's Check-In and Offline Sync genuinely reach audit insertion
+        _factory.Clock.Advance(TimeSpan.FromMinutes(10));
+
+        // Install real PostgreSQL BEFORE INSERT trigger on audit_logs that unconditionally aborts every audit insert
+        await InstallAuditInsertFailureTriggerAsync();
+        try
+        {
+            // 1. Check-In failure -> emp2 MUST NOT get a new Open record or Event
+            var failCheckIn = await emp2Client.PostAsJsonAsync("/api/v1/attendance/check-in",
+                new AttendancePunchRequest("rb-fail-in-0001", "rb-fail-evt-in-1"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failCheckIn.StatusCode);
+
+            // 2. Check-Out failure -> emp1's open record MUST stay Open with CheckOutUtc == null
+            var failCheckOut = await emp1Client.PostAsJsonAsync("/api/v1/attendance/check-out",
+                new AttendancePunchRequest("rb-fail-out-0001", "rb-fail-evt-out-1"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failCheckOut.StatusCode);
+
+            // 3. Offline Sync failure -> zero new sync records / events for emp2
+            var failSyncNow = _factory.Clock.UtcNow;
+            var failSync = await emp2Client.PostAsJsonAsync("/api/v1/attendance/offline-sync", new OfflineAttendanceSyncRequest(
+            [
+                new OfflineAttendanceEventItem("rb-fail-off-in-1", "rb-fail-off-idem-1", AttendanceEventType.CheckIn, failSyncNow.AddMinutes(-2))
+            ]));
+            Assert.Equal(HttpStatusCode.InternalServerError, failSync.StatusCode);
+
+            // 4. Temporary Attendance Register failure -> zero new temporary records
+            var failTempReg = await supClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+                new SupervisorTemporaryAttendanceRequest(
+                    emp2.User.EmployeeId!.Value,
+                    _factory.Clock.UtcNow.AddDays(-3).AddHours(-4),
+                    _factory.Clock.UtcNow.AddDays(-3).AddHours(-1),
+                    "ثبت موقت که باید بازگشت شود",
+                    "rb-fail-temp-0001"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failTempReg.StatusCode);
+
+            // 5. Temporary Attendance Review failure -> pendingTemp MUST remain PendingManagerApproval with 0 reviews
+            var failTempReview = await gmClient.PostAsJsonAsync($"/api/v1/attendance/temporary/{pendingTemp.Id}/review",
+                new AttendanceDecisionRequest(true, "تأیید موقت که باید بازگشت شود"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failTempReview.StatusCode);
+
+            // 6. Correction Request Create failure (on emp1's open record) -> zero correction requests for openPunch
+            var failCorrCreate = await emp1Client.PostAsJsonAsync("/api/v1/attendance/corrections",
+                new CreateAttendanceCorrectionRequest(openPunch.AttendanceRecordId, openPunch.ServerRecordedAtUtc.AddMinutes(-5), null, "درخواست اصلاح که باید بازگشت شود"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failCorrCreate.StatusCode);
+
+            // 7. Correction Review failure -> pendingCorr MUST stay Pending, emp2In stays Completed with original CheckInUtc & 0 reviews
+            var failCorrReview = await gmClient.PostAsJsonAsync($"/api/v1/attendance/corrections/{pendingCorr.Id}/review",
+                new AttendanceDecisionRequest(true, "بررسی اصلاح که باید بازگشت شود"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failCorrReview.StatusCode);
+
+            // 8. Incomplete Detection failure -> advance clock so emp1's openPunch is overdue (>16h); detect MUST roll back
+            _factory.Clock.Advance(TimeSpan.FromHours(20));
+            var failDetect = await gmClient.PostAsync("/api/v1/attendance/incomplete/detect", null);
+            Assert.Equal(HttpStatusCode.InternalServerError, failDetect.StatusCode);
+
+            // 9. Incomplete Resolution failure -> openPunch is overdue, resolve MUST roll back (remains Open, IsIncompleteFlagged=false, CheckOutUtc=null, 0 reviews)
+            var failResolve = await gmClient.PostAsJsonAsync($"/api/v1/attendance/{openPunch.AttendanceRecordId}/resolve-incomplete",
+                new ResolveIncompleteAttendanceRequest(openPunch.ServerRecordedAtUtc.AddHours(8), "تعیین تکلیف که باید بازگشت شود"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failResolve.StatusCode);
+
+            // 10. Device Register failure -> device code RB-FAIL-DEV-01 MUST NOT exist
+            var failDevReg = await gmClient.PostAsJsonAsync("/api/v1/attendance/devices",
+                new RegisterAttendanceDeviceRequest("RB-FAIL-DEV-01", "دستگاه ناموفق", AttendanceDeviceKind.FactoryKioskTerminal));
+            Assert.Equal(HttpStatusCode.InternalServerError, failDevReg.StatusCode);
+
+            // 11. Device Revoke failure -> existingDevice MUST remain IsRevoked=false, IsAuthorized=true
+            var failDevRevoke = await gmClient.PostAsJsonAsync($"/api/v1/attendance/devices/{existingDevice.Id}/revoke",
+                new RevokeAttendanceDeviceRequest("ابطال که باید بازگشت شود"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failDevRevoke.StatusCode);
+
+            // Assert COMPLETE rollback across every single table in PostgreSQL
+            using var verifyScope = _factory.Services.CreateScope();
+            var db = verifyScope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+
+            var emp1Rec = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == openPunch.AttendanceRecordId);
+            Assert.Equal(AttendanceRecordStatus.Open, emp1Rec.Status);
+            Assert.Null(emp1Rec.CheckOutUtc);
+            Assert.False(emp1Rec.IsIncompleteFlagged);
+            Assert.Equal(1, await db.AttendanceEvents.AsNoTracking().CountAsync(e => e.EmployeeId == emp1.User.EmployeeId));
+            Assert.Equal(0, await db.AttendanceCorrectionRequests.AsNoTracking().CountAsync(c => c.AttendanceRecordId == openPunch.AttendanceRecordId));
+            Assert.Equal(0, await db.AttendanceReviews.AsNoTracking().CountAsync(rv => rv.AttendanceRecordId == openPunch.AttendanceRecordId));
+            Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED" && a.RecordId == openPunch.AttendanceRecordId.ToString()));
+            Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_RESOLVED" && a.RecordId == openPunch.AttendanceRecordId.ToString()));
+
+            // emp2 still has ONLY the 2 baseline records (emp2In + pendingTemp), 0 sync records, 0 reviews
+            Assert.Equal(2, await db.AttendanceRecords.AsNoTracking().CountAsync(r => r.EmployeeId == emp2.User.EmployeeId));
+            Assert.Equal(0, await db.AttendanceSyncRecords.AsNoTracking().CountAsync(s => s.EmployeeId == emp2.User.EmployeeId));
+            Assert.Equal(0, await db.AttendanceReviews.AsNoTracking().CountAsync(rv => rv.AttendanceRecordId == emp2In.AttendanceRecordId || rv.AttendanceRecordId == pendingTemp.Id));
+
+            var reloadedCorr = await db.AttendanceCorrectionRequests.AsNoTracking().SingleAsync(c => c.Id == pendingCorr.Id);
+            Assert.Equal(AttendanceCorrectionStatus.Pending, reloadedCorr.Status);
+            var reloadedEmp2In = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == emp2In.AttendanceRecordId);
+            Assert.Equal(AttendanceRecordStatus.Completed, reloadedEmp2In.Status);
+            Assert.Equal(emp2In.ServerRecordedAtUtc, reloadedEmp2In.CheckInUtc);
+
+            var reloadedTemp = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == pendingTemp.Id);
+            Assert.Equal(AttendanceRecordStatus.PendingManagerApproval, reloadedTemp.Status);
+            Assert.True(reloadedTemp.RequiresManagerApproval);
+
+            Assert.False(await db.AttendanceDevices.AsNoTracking().AnyAsync(d => d.DeviceCode == "RB-FAIL-DEV-01"));
+            var reloadedDev = await db.AttendanceDevices.AsNoTracking().SingleAsync(d => d.Id == existingDevice.Id);
+            Assert.False(reloadedDev.IsRevoked);
+            Assert.True(reloadedDev.IsAuthorized);
+            Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_DEVICE_REVOKED" && a.RecordId == existingDevice.Id.ToString()));
+        }
+        finally
+        {
+            await RemoveAuditInsertFailureTriggerAsync();
+        }
+
+        // After removing the trigger, previously rolled-back operations succeed cleanly with no leaked state
+        var recoverDevResp = await gmClient.PostAsJsonAsync("/api/v1/attendance/devices",
+            new RegisterAttendanceDeviceRequest("RB-FAIL-DEV-01", "دستگاه بازیابی‌شده", AttendanceDeviceKind.FactoryKioskTerminal));
+        Assert.Equal(HttpStatusCode.Created, recoverDevResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task AtomicAudit_WhenMainOperationFails_ShouldLeaveZeroSuccessAuditLogs()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.audit.fail", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.32");
+
+        var dept = await CreateDepartmentAsync(gmClient, "AUD-FAIL-D1", "واحد خطای عملیات اصلی");
+        var emp = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.audit.fail", "09123010021", SystemRoles.Employee, dept.Id);
+        var sup = await InviteRegisterAndLoginAsync(gmClient, anonClient, "sup.audit.fail", "09123010022", SystemRoles.Supervisor, dept.Id);
+
+        var empClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.156");
+        var supClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.157");
+
+        // 1. Check-Out without an open record -> 409 Conflict -> 0 ATTENDANCE_CHECK_OUT audit logs
+        var noOpenOut = await empClient.PostAsJsonAsync("/api/v1/attendance/check-out",
+            new AttendancePunchRequest("failmain-noopen-out-1"));
+        Assert.Equal(HttpStatusCode.Conflict, noOpenOut.StatusCode);
+
+        // 2. Valid Check-In (1 audit), then duplicate Check-In (409) & cooldown Check-Out (409) -> STILL only 1 Check-In audit & 0 Check-Out audits
+        var openPunch = (await (await empClient.PostAsJsonAsync("/api/v1/attendance/check-in",
+            new AttendancePunchRequest("failmain-in-0001"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+
+        var dupIn = await empClient.PostAsJsonAsync("/api/v1/attendance/check-in",
+            new AttendancePunchRequest("failmain-in-0002"));
+        Assert.Equal(HttpStatusCode.Conflict, dupIn.StatusCode);
+
+        var cooldownOut = await empClient.PostAsJsonAsync("/api/v1/attendance/check-out",
+            new AttendancePunchRequest("failmain-cool-out-1"));
+        Assert.Equal(HttpStatusCode.Conflict, cooldownOut.StatusCode);
+
+        // 3. Duplicate Pending Correction -> 409 Conflict -> STILL only 1 ATTENDANCE_CORRECTION_REQUESTED audit
+        var corr1Resp = await empClient.PostAsJsonAsync("/api/v1/attendance/corrections",
+            new CreateAttendanceCorrectionRequest(openPunch.AttendanceRecordId, openPunch.ServerRecordedAtUtc.AddMinutes(-10), null, "درخواست اصلاح اول"));
+        Assert.Equal(HttpStatusCode.Created, corr1Resp.StatusCode);
+
+        var corr2Resp = await empClient.PostAsJsonAsync("/api/v1/attendance/corrections",
+            new CreateAttendanceCorrectionRequest(openPunch.AttendanceRecordId, openPunch.ServerRecordedAtUtc.AddMinutes(-5), null, "درخواست اصلاح تکراری"));
+        Assert.Equal(HttpStatusCode.Conflict, corr2Resp.StatusCode);
+
+        // 4. Temporary attendance without CheckOutUtc approved while Open record exists -> 409 Conflict -> 0 ATTENDANCE_TEMPORARY_APPROVED audits
+        var tempNoOut = (await (await supClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(emp.User.EmployeeId!.Value, _factory.Clock.UtcNow.AddMinutes(-20), null, "موقت بدون خروج هنگام وجود رکورد باز", "failmain-temp-1"))).Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+        var tempApproveFail = await gmClient.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempNoOut.Id}/review",
+            new AttendanceDecisionRequest(true, "تلاش تایید متعارض"));
+        Assert.Equal(HttpStatusCode.Conflict, tempApproveFail.StatusCode);
+
+        // 5. Duplicate Device Code (409) & Double Device Revoke (409) -> exactly 1 REGISTERED and 1 REVOKED audit
+        var dev = (await (await gmClient.PostAsJsonAsync("/api/v1/attendance/devices",
+            new RegisterAttendanceDeviceRequest("FAILMAIN-DEV-01", "دستگاه اصلی", AttendanceDeviceKind.FactoryKioskTerminal))).Content.ReadFromJsonAsync<AttendanceDeviceDto>())!;
+        var dupDevResp = await gmClient.PostAsJsonAsync("/api/v1/attendance/devices",
+            new RegisterAttendanceDeviceRequest("FAILMAIN-DEV-01", "دستگاه تکراری", AttendanceDeviceKind.FactoryKioskTerminal));
+        Assert.Equal(HttpStatusCode.Conflict, dupDevResp.StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await gmClient.PostAsJsonAsync($"/api/v1/attendance/devices/{dev.Id}/revoke",
+            new RevokeAttendanceDeviceRequest("ابطال معتبر اول"))).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await gmClient.PostAsJsonAsync($"/api/v1/attendance/devices/{dev.Id}/revoke",
+            new RevokeAttendanceDeviceRequest("ابطال تکراری نامعتبر"))).StatusCode);
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CHECK_IN"));
+        Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CHECK_OUT"));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CORRECTION_REQUESTED"));
+        Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_TEMPORARY_APPROVED"));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_DEVICE_REGISTERED"));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_DEVICE_REVOKED"));
+    }
+
+    [Fact]
+    public async Task AtomicAudit_MultiStepOperations_ShouldRollbackAllStepsAtomicallyWhenAuditFails()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.audit.multi", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.33");
+
+        var dept = await CreateDepartmentAsync(gmClient, "AUD-MUL-D1", "واحد عملیات چندمرحله‌ای");
+        var empPunch = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.audit.mul1", "09123010031", SystemRoles.Employee, dept.Id);
+        var empSync = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.audit.mul2", "09123010032", SystemRoles.Employee, dept.Id);
+
+        var empPunchClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), empPunch.AccessToken), "192.168.50.158");
+        var empSyncClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), empSync.AccessToken), "192.168.50.159");
+
+        // --- Multi-Step Scenario A: Overdue Check-In ---
+        // Step 1 flags stale Open record as Incomplete (+ ATTENDANCE_INCOMPLETE_FLAGGED) and calls SaveChangesAsync;
+        // Step 2 inserts new Open record (+ ATTENDANCE_CHECK_IN) and calls SaveChangesAsync.
+        // Failing ONLY on ATTENDANCE_CHECK_IN MUST roll back BOTH Step 2 AND Step 1!
+        var stalePunch = (await (await empPunchClient.PostAsJsonAsync("/api/v1/attendance/check-in",
+            new AttendancePunchRequest("multi-stale-in-0001"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        _factory.Clock.Advance(TimeSpan.FromHours(20));
+
+        await InstallAuditInsertFailureTriggerAsync("ATTENDANCE_CHECK_IN");
+        try
+        {
+            var failMultiCheckIn = await empPunchClient.PostAsJsonAsync("/api/v1/attendance/check-in",
+                new AttendancePunchRequest("multi-next-in-0002"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failMultiCheckIn.StatusCode);
+        }
+        finally
+        {
+            await RemoveAuditInsertFailureTriggerAsync();
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var staleRec = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == stalePunch.AttendanceRecordId);
+            Assert.Equal(AttendanceRecordStatus.Open, staleRec.Status);
+            Assert.False(staleRec.IsIncompleteFlagged);
+            Assert.Equal(1, await db.AttendanceRecords.AsNoTracking().CountAsync(r => r.EmployeeId == empPunch.User.EmployeeId));
+            Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED" && a.RecordId == stalePunch.AttendanceRecordId.ToString()));
+            Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CHECK_IN"));
+        }
+
+        // --- Multi-Step Scenario B: Overdue Check-Out ---
+        // Failing on ATTENDANCE_INCOMPLETE_FLAGGED MUST roll back the Incomplete flag (status remains Open);
+        // After trigger removal, Check-Out on the overdue record commits Incomplete + ATTENDANCE_INCOMPLETE_FLAGGED atomically and returns 409 Conflict.
+        await InstallAuditInsertFailureTriggerAsync("ATTENDANCE_INCOMPLETE_FLAGGED");
+        try
+        {
+            var failOverdueOut = await empPunchClient.PostAsJsonAsync("/api/v1/attendance/check-out",
+                new AttendancePunchRequest("multi-overdue-out-1"));
+            Assert.Equal(HttpStatusCode.InternalServerError, failOverdueOut.StatusCode);
+        }
+        finally
+        {
+            await RemoveAuditInsertFailureTriggerAsync();
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var staleRec = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == stalePunch.AttendanceRecordId);
+            Assert.Equal(AttendanceRecordStatus.Open, staleRec.Status);
+            Assert.False(staleRec.IsIncompleteFlagged);
+            Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED" && a.RecordId == stalePunch.AttendanceRecordId.ToString()));
+        }
+
+        var committedOverdueOut = await empPunchClient.PostAsJsonAsync("/api/v1/attendance/check-out",
+            new AttendancePunchRequest("multi-overdue-out-2"));
+        Assert.Equal(HttpStatusCode.Conflict, committedOverdueOut.StatusCode);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            var flaggedRec = await db.AttendanceRecords.AsNoTracking().SingleAsync(r => r.Id == stalePunch.AttendanceRecordId);
+            Assert.Equal(AttendanceRecordStatus.Incomplete, flaggedRec.Status);
+            Assert.True(flaggedRec.IsIncompleteFlagged);
+            Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED" && a.RecordId == stalePunch.AttendanceRecordId.ToString()));
+        }
+
+        // --- Multi-Step Scenario C: Multi-item Offline Sync batch ---
+        // Both CheckIn and CheckOut items call SaveChangesAsync inside the batch transaction;
+        // failing on final ATTENDANCE_OFFLINE_SYNC_PROCESSED MUST roll back ALL records, events, and sync rows!
+        var syncNow = _factory.Clock.UtcNow;
+        await InstallAuditInsertFailureTriggerAsync("ATTENDANCE_OFFLINE_SYNC_PROCESSED");
+        try
+        {
+            var failBatchResp = await empSyncClient.PostAsJsonAsync("/api/v1/attendance/offline-sync", new OfflineAttendanceSyncRequest(
+            [
+                new OfflineAttendanceEventItem("multi-off-in-0001", "multi-off-idem-in-1", AttendanceEventType.CheckIn, syncNow.AddHours(-3)),
+                new OfflineAttendanceEventItem("multi-off-out-0001", "multi-off-idem-out-1", AttendanceEventType.CheckOut, syncNow.AddHours(-1))
+            ]));
+            Assert.Equal(HttpStatusCode.InternalServerError, failBatchResp.StatusCode);
+        }
+        finally
+        {
+            await RemoveAuditInsertFailureTriggerAsync();
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+            Assert.Equal(0, await db.AttendanceRecords.AsNoTracking().CountAsync(r => r.EmployeeId == empSync.User.EmployeeId));
+            Assert.Equal(0, await db.AttendanceEvents.AsNoTracking().CountAsync(e => e.EmployeeId == empSync.User.EmployeeId));
+            Assert.Equal(0, await db.AttendanceSyncRecords.AsNoTracking().CountAsync(s => s.EmployeeId == empSync.User.EmployeeId));
+            Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_OFFLINE_SYNC_PROCESSED"));
+        }
+    }
+
+    [Fact]
+    public async Task AtomicAudit_RetriesAndIdempotency_ShouldNeverProduceDuplicateAuditLogs()
+    {
+        var anonClient = _factory.CreateClient();
+        var gm = await _factory.BootstrapSingleManagerAndLoginAsync(anonClient, "gm.audit.retry", "StrongPass#2026!");
+        var gmClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm.AccessToken), "192.168.50.34");
+
+        var dept = await CreateDepartmentAsync(gmClient, "AUD-RET-D1", "واحد تکرار بدون لاگ تکراری");
+        var emp = await InviteRegisterAndLoginAsync(gmClient, anonClient, "emp.audit.retry", "09123010041", SystemRoles.Employee, dept.Id);
+        var sup = await InviteRegisterAndLoginAsync(gmClient, anonClient, "sup.audit.retry", "09123010042", SystemRoles.Supervisor, dept.Id);
+
+        var empClient1 = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.161");
+        var empClient2 = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.162");
+        var supClient1 = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.163");
+        var supClient2 = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.164");
+
+        // 1. Concurrent & sequential Check-In replay with identical IdempotencyKey -> exactly 1 ATTENDANCE_CHECK_IN
+        var checkInPayload = new AttendancePunchRequest("retry-checkin-idem-01", "retry-checkin-evt-01");
+        var checkInRace = await Task.WhenAll(
+            empClient1.PostAsJsonAsync("/api/v1/attendance/check-in", checkInPayload),
+            empClient2.PostAsJsonAsync("/api/v1/attendance/check-in", checkInPayload));
+        Assert.Single(checkInRace, r => r.StatusCode == HttpStatusCode.Created);
+        Assert.Single(checkInRace, r => r.StatusCode == HttpStatusCode.OK);
+
+        var checkInSeqReplay = await empClient1.PostAsJsonAsync("/api/v1/attendance/check-in", checkInPayload);
+        Assert.Equal(HttpStatusCode.OK, checkInSeqReplay.StatusCode);
+        var checkInBody = (await checkInSeqReplay.Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        Assert.True(checkInBody.IsDuplicateReplay);
+
+        // 2. Sequential Check-Out replay with identical IdempotencyKey -> exactly 1 ATTENDANCE_CHECK_OUT
+        _factory.Clock.Advance(TimeSpan.FromHours(6));
+        var checkOutPayload = new AttendancePunchRequest("retry-checkout-idem-01", "retry-checkout-evt-01");
+        Assert.Equal(HttpStatusCode.OK, (await empClient1.PostAsJsonAsync("/api/v1/attendance/check-out", checkOutPayload)).StatusCode);
+        var checkOutReplay = await empClient1.PostAsJsonAsync("/api/v1/attendance/check-out", checkOutPayload);
+        Assert.Equal(HttpStatusCode.OK, checkOutReplay.StatusCode);
+        Assert.True((await checkOutReplay.Content.ReadFromJsonAsync<AttendancePunchResponse>())!.IsDuplicateReplay);
+
+        // 3. Offline Sync batch replayed twice -> exactly 1 ATTENDANCE_OFFLINE_SYNC_PROCESSED
+        _factory.Clock.Advance(TimeSpan.FromHours(3));
+        var syncNow = _factory.Clock.UtcNow;
+        var syncPayload = new OfflineAttendanceSyncRequest(
+        [
+            new OfflineAttendanceEventItem("retry-off-in-0001", "retry-off-idem-in-1", AttendanceEventType.CheckIn, syncNow.AddHours(-2)),
+            new OfflineAttendanceEventItem("retry-off-out-0001", "retry-off-idem-out-1", AttendanceEventType.CheckOut, syncNow.AddHours(-1))
+        ]);
+        Assert.Equal(HttpStatusCode.OK, (await empClient1.PostAsJsonAsync("/api/v1/attendance/offline-sync", syncPayload)).StatusCode);
+        var syncReplayResp = await empClient1.PostAsJsonAsync("/api/v1/attendance/offline-sync", syncPayload);
+        Assert.Equal(HttpStatusCode.OK, syncReplayResp.StatusCode);
+        var syncReplay = (await syncReplayResp.Content.ReadFromJsonAsync<OfflineAttendanceSyncResponse>())!;
+        Assert.Equal(0, syncReplay.SyncedCount);
+        Assert.Equal(2, syncReplay.DuplicateIgnoredCount);
+
+        // 4. Concurrent & sequential Temporary Registration with same IdempotencyKey -> exactly 1 ATTENDANCE_TEMPORARY_REGISTERED
+        var tempPayload = new SupervisorTemporaryAttendanceRequest(
+            emp.User.EmployeeId!.Value,
+            _factory.Clock.UtcNow.AddDays(-2).AddHours(-4),
+            _factory.Clock.UtcNow.AddDays(-2).AddHours(-1),
+            "ثبت موقت با کلید تکرارشونده",
+            "retry-temp-idem-0001");
+        var tempRace = await Task.WhenAll(
+            supClient1.PostAsJsonAsync("/api/v1/attendance/temporary", tempPayload),
+            supClient2.PostAsJsonAsync("/api/v1/attendance/temporary", tempPayload));
+        Assert.All(tempRace, r => Assert.Equal(HttpStatusCode.Created, r.StatusCode));
+        var tempSeqReplay = await supClient1.PostAsJsonAsync("/api/v1/attendance/temporary", tempPayload);
+        Assert.Equal(HttpStatusCode.Created, tempSeqReplay.StatusCode);
+        var tempRecord = (await tempSeqReplay.Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+
+        // 5. Repeated POST /incomplete/detect -> exactly 1 ATTENDANCE_INCOMPLETE_FLAGGED
+        _factory.Clock.Advance(TimeSpan.FromHours(2));
+        var incPunch = (await (await empClient1.PostAsJsonAsync("/api/v1/attendance/check-in",
+            new AttendancePunchRequest("retry-inc-in-0001"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        _factory.Clock.Advance(TimeSpan.FromHours(20));
+
+        var detect1 = (await (await gmClient.PostAsync("/api/v1/attendance/incomplete/detect", null)).Content.ReadFromJsonAsync<IncompleteAttendanceDetectionResponse>())!;
+        var detect2 = (await (await gmClient.PostAsync("/api/v1/attendance/incomplete/detect", null)).Content.ReadFromJsonAsync<IncompleteAttendanceDetectionResponse>())!;
+        Assert.Equal(1, detect1.FlaggedCount);
+        Assert.Equal(0, detect2.FlaggedCount);
+
+        // 6. Device registration with Idempotency-Key HTTP header replayed -> exactly 1 ATTENDANCE_DEVICE_REGISTERED
+        var devPayload = new RegisterAttendanceDeviceRequest("RETRY-DEV-01", "دستگاه آزمون تکرار", AttendanceDeviceKind.FactoryKioskTerminal);
+        using var devReq1 = new HttpRequestMessage(HttpMethod.Post, "/api/v1/attendance/devices") { Content = JsonContent.Create(devPayload) };
+        devReq1.Headers.Add("Idempotency-Key", "retry-dev-http-idem-001");
+        var devResp1 = await gmClient.SendAsync(devReq1);
+        Assert.Equal(HttpStatusCode.Created, devResp1.StatusCode);
+        var dev1 = (await devResp1.Content.ReadFromJsonAsync<AttendanceDeviceDto>())!;
+
+        using var devReq2 = new HttpRequestMessage(HttpMethod.Post, "/api/v1/attendance/devices") { Content = JsonContent.Create(devPayload) };
+        devReq2.Headers.Add("Idempotency-Key", "retry-dev-http-idem-001");
+        var devResp2 = await gmClient.SendAsync(devReq2);
+        Assert.Equal(HttpStatusCode.Created, devResp2.StatusCode);
+        Assert.True(devResp2.Headers.TryGetValues("X-Idempotent-Replayed", out var replayHeader) && replayHeader.Contains("true"));
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CHECK_IN" && a.RecordId == checkInBody.AttendanceRecordId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_CHECK_OUT" && a.RecordId == checkInBody.AttendanceRecordId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_OFFLINE_SYNC_PROCESSED" && a.RecordId == emp.User.EmployeeId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_TEMPORARY_REGISTERED" && a.RecordId == tempRecord.Id.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED" && a.RecordId == incPunch.AttendanceRecordId.ToString()));
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "ATTENDANCE_DEVICE_REGISTERED" && a.RecordId == dev1.Id.ToString()));
+    }
+
+    [Fact]
+    public async Task AtomicAudit_ConcurrentGeneralManagers_ShouldCommitSingleDecisionAndSingleAuditLog()
+    {
+        var anonClient = _factory.CreateClient();
+
+        using var bootReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/bootstrap/general-managers");
+        bootReq.Headers.Add("X-Bootstrap-Secret", _factory.TestBootstrapSecret);
+        bootReq.Content = JsonContent.Create(new BootstrapGeneralManagersRequest(
+        [
+            new BootstrapGeneralManagerInput("gm.audrace.a", "09123010051", "gmaud1@abresan.local", "StrongPass#2026!", "مدیر", "یک", null),
+            new BootstrapGeneralManagerInput("gm.audrace.b", "09123010052", "gmaud2@abresan.local", "StrongPass#2026!", "مدیر", "دو", null)
+        ]));
+        (await anonClient.SendAsync(bootReq)).EnsureSuccessStatusCode();
+
+        var gm1 = (await (await anonClient.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest("gm.audrace.a", "StrongPass#2026!", "dev-gmaud-1", "Test"))).Content.ReadFromJsonAsync<LoginResponse>())!;
+        var gm2 = (await (await anonClient.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest("gm.audrace.b", "StrongPass#2026!", "dev-gmaud-2", "Test"))).Content.ReadFromJsonAsync<LoginResponse>())!;
+
+        var gm1Client = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm1.AccessToken), "192.168.50.35");
+        var gm2Client = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), gm2.AccessToken), "172.20.2.35");
+
+        var dept = await CreateDepartmentAsync(gm1Client, "AUD-GM-D1", "واحد رقابت اتمیک مدیران");
+        var emp = await InviteRegisterAndLoginAsync(gm1Client, anonClient, "emp.audrace", "09123010053", SystemRoles.Employee, dept.Id);
+        var sup = await InviteRegisterAndLoginAsync(gm1Client, anonClient, "sup.audrace", "09123010054", SystemRoles.Supervisor, dept.Id);
+
+        var empClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), emp.AccessToken), "192.168.50.165");
+        var supClient = AbresanTestFactory.WithRemoteIp(AbresanTestFactory.WithBearer(_factory.CreateClient(), sup.AccessToken), "192.168.50.166");
+
+        // 1. Concurrent GM Correction Review -> 1 OK + 1 Conflict, and EXACTLY 1 decision AuditLog
+        var completedPunch = (await (await empClient.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("audrace-in-0001"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        _factory.Clock.Advance(TimeSpan.FromHours(5));
+        await empClient.PostAsJsonAsync("/api/v1/attendance/check-out", new AttendancePunchRequest("audrace-out-0001"));
+
+        var corr = (await (await empClient.PostAsJsonAsync("/api/v1/attendance/corrections",
+            new CreateAttendanceCorrectionRequest(completedPunch.AttendanceRecordId, completedPunch.ServerRecordedAtUtc.AddMinutes(-10), null, "درخواست اصلاح رقابت اتمیک"))).Content.ReadFromJsonAsync<AttendanceCorrectionRequestDto>())!;
+
+        var corrRace = await Task.WhenAll(
+            gm1Client.PostAsJsonAsync($"/api/v1/attendance/corrections/{corr.Id}/review", new AttendanceDecisionRequest(true, "تایید مدیر اول")),
+            gm2Client.PostAsJsonAsync($"/api/v1/attendance/corrections/{corr.Id}/review", new AttendanceDecisionRequest(false, "رد مدیر دوم")));
+        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Conflict], corrRace.Select(r => r.StatusCode).OrderBy(s => (int)s).ToArray());
+
+        // 2. Concurrent GM Incomplete Detection + Concurrent GM Incomplete Resolution -> EXACTLY 1 FLAGGED & 1 RESOLVED AuditLog
+        _factory.Clock.Advance(TimeSpan.FromHours(2));
+        var incPunch = (await (await empClient.PostAsJsonAsync("/api/v1/attendance/check-in", new AttendancePunchRequest("audrace-in-0002"))).Content.ReadFromJsonAsync<AttendancePunchResponse>())!;
+        _factory.Clock.Advance(TimeSpan.FromHours(20));
+
+        var detectRace = await Task.WhenAll(
+            gm1Client.PostAsync("/api/v1/attendance/incomplete/detect", null),
+            gm2Client.PostAsync("/api/v1/attendance/incomplete/detect", null));
+        Assert.All(detectRace, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+        var d1 = (await detectRace[0].Content.ReadFromJsonAsync<IncompleteAttendanceDetectionResponse>())!;
+        var d2 = (await detectRace[1].Content.ReadFromJsonAsync<IncompleteAttendanceDetectionResponse>())!;
+        Assert.Equal(1, d1.FlaggedCount + d2.FlaggedCount);
+
+        var resolveRace = await Task.WhenAll(
+            gm1Client.PostAsJsonAsync($"/api/v1/attendance/{incPunch.AttendanceRecordId}/resolve-incomplete",
+                new ResolveIncompleteAttendanceRequest(incPunch.ServerRecordedAtUtc.AddHours(8), "تعیین تکلیف مدیر اول")),
+            gm2Client.PostAsJsonAsync($"/api/v1/attendance/{incPunch.AttendanceRecordId}/resolve-incomplete",
+                new ResolveIncompleteAttendanceRequest(null, "تثبیت ناقص مدیر دوم")));
+        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Conflict], resolveRace.Select(r => r.StatusCode).OrderBy(s => (int)s).ToArray());
+
+        // 3. Concurrent GM Temporary Attendance Review -> 1 OK + 1 Conflict, and EXACTLY 1 decision AuditLog
+        var tempRecord = (await (await supClient.PostAsJsonAsync("/api/v1/attendance/temporary",
+            new SupervisorTemporaryAttendanceRequest(
+                emp.User.EmployeeId!.Value,
+                _factory.Clock.UtcNow.AddDays(-2).AddHours(-4),
+                _factory.Clock.UtcNow.AddDays(-2).AddHours(-1),
+                "تردد موقت رقابت اتمیک",
+                "audrace-temp-0001"))).Content.ReadFromJsonAsync<AttendanceRecordDetailDto>())!;
+
+        var tempRace = await Task.WhenAll(
+            gm1Client.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempRecord.Id}/review", new AttendanceDecisionRequest(true, "تایید موقت مدیر اول")),
+            gm2Client.PostAsJsonAsync($"/api/v1/attendance/temporary/{tempRecord.Id}/review", new AttendanceDecisionRequest(false, "رد موقت مدیر دوم")));
+        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Conflict], tempRace.Select(r => r.StatusCode).OrderBy(s => (int)s).ToArray());
+
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a =>
+            (a.ActionType == "ATTENDANCE_CORRECTION_APPROVED" || a.ActionType == "ATTENDANCE_CORRECTION_REJECTED") &&
+            a.RecordId == completedPunch.AttendanceRecordId.ToString()));
+
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a =>
+            a.ActionType == "ATTENDANCE_INCOMPLETE_FLAGGED" &&
+            a.RecordId == incPunch.AttendanceRecordId.ToString()));
+
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a =>
+            a.ActionType == "ATTENDANCE_INCOMPLETE_RESOLVED" &&
+            a.RecordId == incPunch.AttendanceRecordId.ToString()));
+
+        Assert.Equal(1, await db.AuditLogs.AsNoTracking().CountAsync(a =>
+            (a.ActionType == "ATTENDANCE_TEMPORARY_APPROVED" || a.ActionType == "ATTENDANCE_TEMPORARY_REJECTED") &&
+            a.RecordId == tempRecord.Id.ToString()));
+    }
+
+    private async Task InstallAuditInsertFailureTriggerAsync(string? onlyForActionType = null)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+
+        var conditionSql = string.IsNullOrEmpty(onlyForActionType)
+            ? "TRUE"
+            : $"NEW.\"ActionType\" = '{onlyForActionType.Replace("'", "''", StringComparison.Ordinal)}'";
+
+        var sql = $"""
+            CREATE OR REPLACE FUNCTION fn_test_fail_audit_insert()
+            RETURNS trigger AS $audit_fail$
+            BEGIN
+                IF {conditionSql} THEN
+                    RAISE EXCEPTION 'Simulated audit_logs insert failure for %', NEW."ActionType"
+                        USING ERRCODE = 'P0001';
+                END IF;
+                RETURN NEW;
+            END;
+            $audit_fail$ LANGUAGE plpgsql;
+
+            DROP TRIGGER IF EXISTS trg_test_fail_audit_insert ON audit_logs;
+            CREATE TRIGGER trg_test_fail_audit_insert
+                BEFORE INSERT ON audit_logs
+                FOR EACH ROW
+                EXECUTE FUNCTION fn_test_fail_audit_insert();
+            """;
+
+        await db.Database.ExecuteSqlRawAsync(sql);
+    }
+
+    private async Task RemoveAuditInsertFailureTriggerAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+
+        const string sql = """
+            DROP TRIGGER IF EXISTS trg_test_fail_audit_insert ON audit_logs;
+            DROP FUNCTION IF EXISTS fn_test_fail_audit_insert();
+            """;
+
+        await db.Database.ExecuteSqlRawAsync(sql);
+    }
+
     private static async Task<DepartmentDto> CreateDepartmentAsync(HttpClient gmClient, string code, string name)
     {
         var resp = await gmClient.PostAsJsonAsync("/api/v1/organization/departments", new CreateDepartmentRequest(code, name, null, null));

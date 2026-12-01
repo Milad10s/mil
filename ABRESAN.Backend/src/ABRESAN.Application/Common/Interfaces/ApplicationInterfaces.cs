@@ -111,6 +111,12 @@ public sealed record AuditEntryInput(
 public interface IAuditLogService
 {
     Task WriteAsync(AuditEntryInput entry, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Stages an immutable AuditLog entry inside the active DbContext transaction without calling SaveChangesAsync.
+    /// Must only be invoked inside an active database transaction so business mutations and audit logs commit or roll back atomically.
+    /// </summary>
+    void StageInCurrentTransaction(AuditEntryInput entry);
 }
 
 public interface IPersonnelCodeGenerator

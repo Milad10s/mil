@@ -41,21 +41,36 @@ public sealed class AbresanDbContext : DbContext, IAbresanDbContext
         CancellationToken cancellationToken = default)
         where TResult : Result
     {
+        if (Database.CurrentTransaction is not null)
+        {
+            throw new InvalidOperationException("Nested database transactions are not supported.");
+        }
+
         var strategy = Database.CreateExecutionStrategy();
         return strategy.ExecuteAsync(async () =>
         {
             await using var transaction = await Database.BeginTransactionAsync(cancellationToken);
-            var result = await operation(cancellationToken);
-            if (result.IsSuccess)
+            try
             {
-                await transaction.CommitAsync(cancellationToken);
-            }
-            else
-            {
-                await transaction.RollbackAsync(cancellationToken);
-            }
+                var result = await operation(cancellationToken);
+                if (result.IsSuccess)
+                {
+                    await transaction.CommitAsync(cancellationToken);
+                }
+                else
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                    ChangeTracker.Clear();
+                }
 
-            return result;
+                return result;
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None);
+                ChangeTracker.Clear();
+                throw;
+            }
         });
     }
 

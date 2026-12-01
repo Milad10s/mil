@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using ABRESAN.Application.Common.Interfaces;
 using ABRESAN.Domain.Contracts;
 using ABRESAN.Domain.Entities;
@@ -17,8 +18,25 @@ public sealed class AuditLogService : IAuditLogService
 {
     private static readonly HashSet<string> SensitiveKeyFragments = new(StringComparer.OrdinalIgnoreCase)
     {
-        "password", "secret", "token", "hash", "authorization", "apikey", "signingkey"
+        "password", "passwd", "pwd",
+        "otp", "onetimecode", "verificationcode", "smscode",
+        "secret", "token", "jwt", "bearer",
+        "hash", "salt", "securitystamp",
+        "authorization", "apikey", "api_key", "signingkey", "privatekey", "clientsecret",
+        "cookie", "credential", "connectionstring"
     };
+
+    private static readonly Regex BearerTokenPattern = new(
+        @"\bBearer\s+[A-Za-z0-9\-._~+/]+=*",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex RawJwtPattern = new(
+        @"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex InlineSecretPattern = new(
+        @"\b(password|passwd|pwd|otp|otp_code|otpcode|token|access_token|refresh_token|secret|apikey|api_key|authorization)\s*([:=])\s*([^\s,;\]\}\)]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -39,7 +57,24 @@ public sealed class AuditLogService : IAuditLogService
 
     public async Task WriteAsync(AuditEntryInput entry, CancellationToken cancellationToken = default)
     {
-        var audit = new AuditLog
+        _db.AuditLogs.Add(BuildAuditLog(entry));
+        await _db.SaveChangesAsync(cancellationToken);
+    }
+
+    public void StageInCurrentTransaction(AuditEntryInput entry)
+    {
+        if (_db.Database.CurrentTransaction is null)
+        {
+            throw new InvalidOperationException(
+                "StageInCurrentTransaction must be invoked inside an active database transaction.");
+        }
+
+        _db.AuditLogs.Add(BuildAuditLog(entry));
+    }
+
+    private AuditLog BuildAuditLog(AuditEntryInput entry)
+    {
+        return new AuditLog
         {
             ActorUserId = entry.OverrideActorUserId ?? _currentUser.UserId,
             ActorUsername = entry.OverrideActorUsername ?? _currentUser.Username,
@@ -49,7 +84,7 @@ public sealed class AuditLogService : IAuditLogService
             RecordId = entry.RecordId,
             OldValuesJson = SerializeRedacted(entry.OldValues),
             NewValuesJson = SerializeRedacted(entry.NewValues),
-            Reason = entry.Reason,
+            Reason = RedactInlineSecrets(entry.Reason),
             OccurredAtUtc = _clock.UtcNow,
             RequestId = string.IsNullOrWhiteSpace(_currentUser.RequestId) ? Guid.NewGuid().ToString("N") : _currentUser.RequestId,
             CorrelationId = _currentUser.CorrelationId,
@@ -60,9 +95,6 @@ public sealed class AuditLogService : IAuditLogService
             StatusCode = entry.StatusCode,
             IsSecurityEvent = entry.IsSecurityEvent
         };
-
-        _db.AuditLogs.Add(audit);
-        await _db.SaveChangesAsync(cancellationToken);
     }
 
     private static string? SerializeRedacted(object? value)
@@ -93,6 +125,14 @@ public sealed class AuditLogService : IAuditLogService
                 {
                     obj[key] = "[REDACTED]";
                 }
+                else if (obj[key] is JsonValue val && val.TryGetValue<string>(out var strVal))
+                {
+                    var sanitized = RedactInlineSecrets(strVal);
+                    if (!string.Equals(sanitized, strVal, StringComparison.Ordinal))
+                    {
+                        obj[key] = sanitized;
+                    }
+                }
                 else if (obj[key] is { } child)
                 {
                     RedactNode(child);
@@ -101,14 +141,35 @@ public sealed class AuditLogService : IAuditLogService
         }
         else if (node is JsonArray arr)
         {
-            foreach (var item in arr)
+            for (var i = 0; i < arr.Count; i++)
             {
-                if (item is not null)
+                if (arr[i] is JsonValue val && val.TryGetValue<string>(out var strVal))
+                {
+                    var sanitized = RedactInlineSecrets(strVal);
+                    if (!string.Equals(sanitized, strVal, StringComparison.Ordinal))
+                    {
+                        arr[i] = sanitized;
+                    }
+                }
+                else if (arr[i] is { } item)
                 {
                     RedactNode(item);
                 }
             }
         }
+    }
+
+    private static string? RedactInlineSecrets(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return text;
+        }
+
+        var result = BearerTokenPattern.Replace(text, "Bearer [REDACTED]");
+        result = RawJwtPattern.Replace(result, "[REDACTED_JWT]");
+        result = InlineSecretPattern.Replace(result, "$1$2[REDACTED]");
+        return result;
     }
 }
 

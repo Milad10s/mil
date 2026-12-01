@@ -1,7 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using ABRESAN.Application.Common.Interfaces;
 using ABRESAN.Application.Common.Options;
 using ABRESAN.Application.DTOs;
+using ABRESAN.Domain.Common;
 using ABRESAN.Domain.Enums;
 using ABRESAN.Infrastructure.Persistence;
 using ABRESAN.Infrastructure.Security;
@@ -193,5 +196,112 @@ public sealed class AuditLogAndValidationTests : IAsyncLifetime
         Assert.Equal(IPAddress.Parse("192.168.50.25"), validMultiHop.ResolvedClientIp);
         Assert.True(validMultiHop.IsAllowedForStandardAttendance);
         Assert.True(validMultiHop.IsAllowedForManagerRemoteAccess);
+    }
+
+    [Fact]
+    public async Task AuditLogService_ShouldRedactPasswordsOtpTokensAndInlineSecrets_RejectStageOutsideTransaction_AndBlockNestedTransactions()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AbresanDbContext>();
+        var auditService = scope.ServiceProvider.GetRequiredService<IAuditLogService>();
+
+        // 1. StageInCurrentTransaction MUST reject calls outside an active database transaction
+        var stageEx = Assert.Throws<InvalidOperationException>(() =>
+            auditService.StageInCurrentTransaction(new AuditEntryInput(
+                ActionType: "TEST_OUTSIDE_TX",
+                EntityName: "AttendanceRecord",
+                RecordId: "outside-tx-1")));
+        Assert.Contains("active database transaction", stageEx.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "TEST_OUTSIDE_TX"));
+
+        // 2. Nested ExecuteInTransactionAsync MUST be rejected and roll back cleanly without leaking staged audits
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            db.ExecuteInTransactionAsync(async innerCt =>
+            {
+                auditService.StageInCurrentTransaction(new AuditEntryInput(
+                    ActionType: "TEST_NESTED_TX_OUTER",
+                    EntityName: "AttendanceRecord",
+                    RecordId: "nested-1"));
+                await db.SaveChangesAsync(innerCt);
+
+                return await db.ExecuteInTransactionAsync(_ => Task.FromResult(Result.Success()), innerCt);
+            }));
+        Assert.Equal(0, await db.AuditLogs.AsNoTracking().CountAsync(a => a.ActionType == "TEST_NESTED_TX_OUTER"));
+
+        // 3. Redaction inside a valid transaction MUST scrub Password, OTP, Token, Bearer/JWT, and inline secrets
+        const string fakeJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFCUkVTQU4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        var recordId = Guid.NewGuid().ToString();
+
+        var txResult = await db.ExecuteInTransactionAsync(async innerCt =>
+        {
+            auditService.StageInCurrentTransaction(new AuditEntryInput(
+                ActionType: "TEST_REDACTION_ATOMIC",
+                EntityName: "AttendanceRecord",
+                RecordId: recordId,
+                OldValues: new
+                {
+                    Password = "MyPlainPassword#99",
+                    OtpCode = "482910",
+                    VerificationCode = "771204",
+                    AccessToken = "raw-access-token-xyz",
+                    RefreshToken = "raw-refresh-token-xyz",
+                    ApiKey = "abresan-api-key-999",
+                    ClientSecret = "super-client-secret",
+                    SecurityStamp = "stamp-secret-123",
+                    SafeField = "شیفت صبح سالن تولید"
+                },
+                NewValues: new
+                {
+                    Authorization = $"Bearer {fakeJwt}",
+                    Nested = new
+                    {
+                        UserOtp = "993311",
+                        InlineNote = $"توضیح با Bearer myBearerTok123 و otp=654321 و password=SecretValue!1 و jwt {fakeJwt}"
+                    },
+                    Items = new[] { "مقدار سالم فارسی", "token=InlineArrayToken777" }
+                },
+                Reason: $"تایید تردد؛ password=ReasonPass#1 otp=112233 Bearer reasonBearer999 {fakeJwt}"));
+
+            await db.SaveChangesAsync(innerCt);
+            return Result.Success();
+        });
+
+        Assert.True(txResult.IsSuccess);
+
+        var saved = await db.AuditLogs.AsNoTracking()
+            .SingleAsync(a => a.ActionType == "TEST_REDACTION_ATOMIC" && a.RecordId == recordId);
+
+        var combined = $"{saved.OldValuesJson}|{saved.NewValuesJson}|{saved.Reason}";
+
+        Assert.DoesNotContain("MyPlainPassword#99", combined);
+        Assert.DoesNotContain("482910", combined);
+        Assert.DoesNotContain("771204", combined);
+        Assert.DoesNotContain("raw-access-token-xyz", combined);
+        Assert.DoesNotContain("raw-refresh-token-xyz", combined);
+        Assert.DoesNotContain("abresan-api-key-999", combined);
+        Assert.DoesNotContain("super-client-secret", combined);
+        Assert.DoesNotContain("stamp-secret-123", combined);
+        Assert.DoesNotContain("993311", combined);
+        Assert.DoesNotContain("myBearerTok123", combined);
+        Assert.DoesNotContain("654321", combined);
+        Assert.DoesNotContain("SecretValue!1", combined);
+        Assert.DoesNotContain("InlineArrayToken777", combined);
+        Assert.DoesNotContain("ReasonPass#1", combined);
+        Assert.DoesNotContain("112233", combined);
+        Assert.DoesNotContain("reasonBearer999", combined);
+        Assert.DoesNotContain(fakeJwt, combined);
+
+        Assert.Contains("[REDACTED]", combined);
+        Assert.Contains("[REDACTED_JWT]", combined);
+        Assert.Contains("تایید تردد", saved.Reason);
+
+        var oldNode = JsonNode.Parse(saved.OldValuesJson!)!;
+        var newNode = JsonNode.Parse(saved.NewValuesJson!)!;
+        Assert.Equal("شیفت صبح سالن تولید", oldNode["safeField"]?.GetValue<string>());
+        Assert.Equal("[REDACTED]", oldNode["password"]?.GetValue<string>());
+        Assert.Equal("[REDACTED]", oldNode["otpCode"]?.GetValue<string>());
+        Assert.Equal("[REDACTED]", newNode["authorization"]?.GetValue<string>());
+        Assert.Equal("[REDACTED]", newNode["nested"]?["userOtp"]?.GetValue<string>());
+        Assert.Equal("مقدار سالم فارسی", newNode["items"]?[0]?.GetValue<string>());
     }
 }
